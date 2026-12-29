@@ -71,13 +71,13 @@ int nsu_autostart_set(int install) {
     if (!install) {
         remove(path);
         if (nsu_file_exists(path)) {
-            nsu_strlcpy(nsu_error, "无法移除开机自启配置，请检查文件权限。", NSU_ERROR_CAP);
+            nsu_strlcpy(nsu_error, "无法移除开机自启配置，请检查文件权限", NSU_ERROR_CAP);
             return 0;
         }
         return 1;
     }
     if (!nsu_executable_path(exe, sizeof(exe))) {
-        nsu_strlcpy(nsu_error, "无法确定程序路径，不能注册开机自启。", NSU_ERROR_CAP);
+        nsu_strlcpy(nsu_error, "无法确定程序路径，不能注册开机自启", NSU_ERROR_CAP);
         return 0;
     }
     nsu_strlcpy(dir, path, sizeof(dir));
@@ -103,7 +103,7 @@ int nsu_autostart_set(int install) {
              "</plist>\n",
              escaped);
     if (!nsu_write_file_atomic(path, xml, strlen(xml)) || !nsu_file_exists(path)) {
-        nsu_strlcpy(nsu_error, "开机自启配置写入失败，请检查用户目录权限。", NSU_ERROR_CAP);
+        nsu_strlcpy(nsu_error, "开机自启配置写入失败，请检查用户目录权限", NSU_ERROR_CAP);
         return 0;
     }
     return 1;
@@ -152,13 +152,13 @@ int nsu_autostart_set(int install) {
     if (!install) {
         remove(path);
         if (nsu_file_exists(path)) {
-            nsu_strlcpy(nsu_error, "无法移除开机自启配置，请检查文件权限。", NSU_ERROR_CAP);
+            nsu_strlcpy(nsu_error, "无法移除开机自启配置，请检查文件权限", NSU_ERROR_CAP);
             return 0;
         }
         return 1;
     }
     if (!nsu_executable_path(exe, sizeof(exe))) {
-        nsu_strlcpy(nsu_error, "无法确定程序路径，不能注册开机自启。", NSU_ERROR_CAP);
+        nsu_strlcpy(nsu_error, "无法确定程序路径，不能注册开机自启", NSU_ERROR_CAP);
         return 0;
     }
     nsu_strlcpy(dir, path, sizeof(dir));
@@ -172,7 +172,7 @@ int nsu_autostart_set(int install) {
              "[Desktop Entry]\n"
              "Type=Application\n"
              "Version=1.0\n"
-             "Name=NSU 校园网自动登录\n"
+             "Name=NSU-NetLogin\n"
              "Comment=成都东软学院校园网自动登录\n"
              "Exec=%s --startup\n"
              "Icon=nsu-netlogin\n"
@@ -181,7 +181,7 @@ int nsu_autostart_set(int install) {
              "X-GNOME-Autostart-enabled=true\n",
              escaped);
     if (!nsu_write_file_atomic(path, content, strlen(content)) || !nsu_file_exists(path)) {
-        nsu_strlcpy(nsu_error, "开机自启配置写入失败，请检查用户目录权限。", NSU_ERROR_CAP);
+        nsu_strlcpy(nsu_error, "开机自启配置写入失败，请检查用户目录权限", NSU_ERROR_CAP);
         return 0;
     }
     return 1;

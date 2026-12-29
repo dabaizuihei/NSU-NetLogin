@@ -16,10 +16,10 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "dabaizuihei"
-            VALUE "FileDescription", "NSU Campus Network CLI"
+            VALUE "FileDescription", "NSU-NetLogin CLI"
             VALUE "FileVersion", "2.0.0"
             VALUE "InternalName", "nsu"
-            VALUE "LegalCopyright", "Original by L1Xu4n; cross-platform refactor by dabaizuihei"
+            VALUE "LegalCopyright", "dabaizuihei"
             VALUE "OriginalFilename", "nsu.exe"
             VALUE "ProductName", "NSU-NetLogin CLI"
             VALUE "ProductVersion", "2.0.0"

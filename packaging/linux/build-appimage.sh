@@ -22,7 +22,7 @@ mkdir -p "$APPDIR/usr/bin" \
 
 install -m 0755 "$BUILD_DIR/NSU-NetLogin" "$APPDIR/usr/bin/NSU-NetLogin"
 install -m 0755 "$BUILD_DIR/nsu" "$APPDIR/usr/bin/nsu"
-install -m 0644 "$ROOT/app/assets/logo.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/nsu-netlogin.png"
+install -m 0644 "$ROOT/packaging/assets/logo.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/nsu-netlogin.png"
 install -m 0644 "$ROOT/packaging/linux/nsu-netlogin.desktop" "$APPDIR/usr/share/applications/nsu-netlogin.desktop"
 cp "$APPDIR/usr/share/applications/nsu-netlogin.desktop" "$APPDIR/nsu-netlogin.desktop"
 ln -sf usr/share/icons/hicolor/256x256/apps/nsu-netlogin.png "$APPDIR/nsu-netlogin.png"

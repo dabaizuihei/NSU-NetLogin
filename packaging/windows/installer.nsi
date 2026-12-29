@@ -17,7 +17,7 @@ Unicode True
   !error "ICON is required"
 !endif
 
-Name "NSU Campus Network ${APP_VERSION}"
+Name "NSU-NetLogin ${APP_VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\NSU-NetLogin"
 InstallDirRegKey HKCU "Software\NSU-NetLogin" "InstallDir"
@@ -28,8 +28,8 @@ VIProductVersion "2.0.0.0"
 VIAddVersionKey "ProductName" "NSU-NetLogin"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "CompanyName" "dabaizuihei"
-VIAddVersionKey "FileDescription" "NSU Campus Network Auto Login Installer"
-VIAddVersionKey "LegalCopyright" "Original by L1Xu4n; cross-platform refactor by dabaizuihei"
+VIAddVersionKey "FileDescription" "NSU-NetLogin Installer"
+VIAddVersionKey "LegalCopyright" "dabaizuihei"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${ICON}"
@@ -42,7 +42,7 @@ VIAddVersionKey "LegalCopyright" "Original by L1Xu4n; cross-platform refactor by
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-Section "NSU Campus Network" SEC_MAIN
+Section "NSU-NetLogin" SEC_MAIN
   SetShellVarContext current
   SetOutPath "$INSTDIR"
   File "/oname=NSU-NetLogin.exe" "${APP_EXE}"
@@ -55,9 +55,9 @@ Section "NSU Campus Network" SEC_MAIN
   CreateShortCut "$SMPROGRAMS\NSU-NetLogin\NSU CLI.lnk" "$INSTDIR\nsu.exe" "--help" "$INSTDIR\nsu.exe" 0
   CreateShortCut "$DESKTOP\NSU-NetLogin.lnk" "$INSTDIR\NSU-NetLogin.exe" "" "$INSTDIR\NSU-NetLogin.exe" 0
 
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "DisplayName" "NSU Campus Network"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "DisplayName" "NSU-NetLogin"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "DisplayVersion" "${APP_VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "Publisher" "dabaizuihei (original by L1Xu4n)"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "Publisher" "dabaizuihei"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "DisplayIcon" "$INSTDIR\NSU-NetLogin.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "UninstallString" '"$INSTDIR\uninstall.exe"'

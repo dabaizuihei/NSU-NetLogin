@@ -371,9 +371,9 @@ void nsu_phone_guidance(NsuJson *j) {
         number[0] = '\0';
     }
     if (number[0])
-        nsu_set_error("需要电话验证，请拨打：%s\r\n\r\n按校园网网页提示完成验证后，再点击“上线”。", number);
+        nsu_set_error("需要电话验证，请拨打：%s\r\n\r\n完成拨号后程序将自动尝试上线", number);
     else
-        nsu_set_error("校园网要求电话验证，但未返回可识别的拨号号码。\r\n\r\n请点击“打开验证网页”查看号码并完成验证，再点击“上线”。");
+        nsu_set_error("校园网要求电话验证，未返回可识别的拨号号码\r\n\r\n请打开 WebCC 查看号码并完成验证，程序将自动尝试上线");
 }
 
 /* Validate the IP and online-device array before deciding whether this device is online. */

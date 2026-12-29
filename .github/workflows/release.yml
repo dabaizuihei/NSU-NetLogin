@@ -126,7 +126,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           FILES="dist/NSU-NetLogin-v2.0.0-windows-x64-setup.exe dist/NSU-NetLogin-v2.0.0-macos-universal.dmg dist/NSU-NetLogin-v2.0.0-linux-x86_64.AppImage dist/SHA256SUMS.txt"
-          NOTES="Cross-platform campus network login client (Windows / macOS / Linux). Original project by L1Xu4n; cross-platform wxWidgets + C CLI refactor preserves L1Xu4n attribution. Includes Windows NSIS installer, universal macOS DMG, Linux AppImage, and SHA256SUMS.txt."
+          NOTES="Cross-platform campus network login client (Windows / macOS / Linux). Cross-platform wxWidgets GUI and pure C CLI. Includes Windows NSIS installer, universal macOS DMG, Linux AppImage, and SHA256SUMS.txt."
           if gh release view v2.0.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload v2.0.0 $FILES --repo "$GITHUB_REPOSITORY" --clobber
           else

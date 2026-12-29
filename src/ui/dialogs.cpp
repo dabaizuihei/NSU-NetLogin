@@ -1,11 +1,14 @@
+#include "i18n.h"
+#include "widgets.h"
+#include "nsu_xpm.h"
+#include <wx/bmpbndl.h>
+#include <wx/settings.h>
 #include "dialogs.h"
-#include <wx/clipbrd.h>
 #include <wx/filename.h>
 #include <wx/stdpaths.h>
 #include <wx/utils.h>
 #include "nsu.h"
 
-static void ApplyDialogTheme(wxWindow *win);
 
 static bool LaunchChromiumDirect(const wxString &exe, const wxString &profile_dir) {
     if (exe.empty() || !wxFileName::FileExists(exe)) return false;
@@ -59,172 +62,87 @@ bool OpenPortalDirect(wxWindow *parent) {
     return wxLaunchDefaultBrowser(wxString::FromUTF8(NSU_PORTAL_URL));
 }
 
-#include <functional>
 
-static void ApplyDialogTheme(wxWindow *win) {
-    const bool dark = wxSystemSettings::GetAppearance().IsDark();
-    if (!dark) return;
-    const wxColour bg(24, 32, 45);
-    const wxColour fg(237, 242, 250);
-    const wxColour muted(154, 168, 188);
-    win->SetBackgroundColour(bg);
-    std::function<void(wxWindow *)> walk = [&](wxWindow *w) {
-        for (wxWindow *child : w->GetChildren()) {
-            if (dynamic_cast<wxStaticText *>(child)) {
-                wxStaticText *st = static_cast<wxStaticText *>(child);
-                wxColour cur = st->GetForegroundColour();
-                st->SetForegroundColour((cur.Red() < 130) ? fg : muted);
-                st->SetBackgroundColour(bg);
-            } else if (dynamic_cast<wxTextCtrl *>(child)) {
-                child->SetBackgroundColour(wxColour(15, 22, 33));
-                child->SetForegroundColour(fg);
-            } else if (!dynamic_cast<wxButton *>(child)) {
-                child->SetBackgroundColour(bg);
-            }
-            walk(child);
-        }
-    };
-    walk(win);
-}
-ChooseDialog::ChooseDialog(wxWindow *parent, const wxString &wired_mac, const wxString &wifi_mac)
-    : wxDialog(parent, wxID_ANY, wxString::FromUTF8("校园网连接方式"), wxDefaultPosition, wxDefaultSize,
-               wxDEFAULT_DIALOG_STYLE | wxSTAY_ON_TOP),
-      timer_(this) {
-    auto *outer = new wxBoxSizer(wxVERTICAL);
-
-    auto *title = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("Wi-Fi 和网线均已连接"));
-    wxFont tf = title->GetFont();
-    tf.SetPointSize(tf.GetPointSize() + 2);
-    tf.SetWeight(wxFONTWEIGHT_BOLD);
-    title->SetFont(tf);
-    outer->Add(title, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(22));
-
-    auto *desc = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("选择用于校园网认证的网卡。"));
-    outer->Add(desc, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(8));
-
-    auto *wired = new wxButton(this, wxID_NO,
-                               wxString::FromUTF8("使用网线（MAC ") + wired_mac + wxString::FromUTF8("）"));
-    auto *wifi = new wxButton(this, wxID_YES,
-                              wxString::FromUTF8("使用 Wi-Fi（MAC ") + wifi_mac + wxString::FromUTF8("）"));
-    wired->SetMinSize(FromDIP(wxSize(360, 44)));
-    wifi->SetMinSize(FromDIP(wxSize(360, 44)));
-    outer->Add(wired, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(18));
-    outer->Add(wifi, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(10));
-
-    countdown_ = new wxStaticText(
-        this, wxID_ANY, wxString::FromUTF8("10 秒后自动使用网线 MAC"));
-    countdown_->SetForegroundColour(wxSystemSettings::GetColour(wxSYS_COLOUR_GRAYTEXT));
-    outer->Add(countdown_, 0, wxALIGN_CENTER_HORIZONTAL | wxALL, FromDIP(16));
-
-    SetSizerAndFit(outer);
-    CentreOnParent();
-
-    wired->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
-        timer_.Stop();
-        EndModal(wxID_NO);
-    });
-    wifi->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
-        timer_.Stop();
-        EndModal(wxID_YES);
-    });
-    Bind(wxEVT_TIMER, &ChooseDialog::OnTick, this);
-    Bind(wxEVT_CLOSE_WINDOW, &ChooseDialog::OnClose, this);
-    timer_.Start(1000);
-    ApplyDialogTheme(this);
-}
-
-void ChooseDialog::OnTick(wxTimerEvent &evt) {
-    (void)evt;
-    remaining_--;
-    if (remaining_ <= 0) {
-        timer_.Stop();
-        EndModal(wxID_NO);
-        return;
-    }
-    countdown_->SetLabel(wxString::Format(wxString::FromUTF8("%d 秒后自动使用网线 MAC"), remaining_));
-    Layout();
-}
-
-void ChooseDialog::OnClose(wxCloseEvent &evt) {
-    evt.Veto();
-    timer_.Stop();
-    EndModal(wxID_NO);
+static wxFont AboutLabelFont(wxWindow *w, int delta = 0, bool bold = false) {
+    wxFont f = w->GetFont();
+    if (delta != 0) f.SetPointSize(f.GetPointSize() + delta);
+    f.SetWeight(bold ? wxFONTWEIGHT_BOLD : wxFONTWEIGHT_NORMAL);
+    return f;
 }
 
 AboutDialog::AboutDialog(wxWindow *parent)
-    : wxDialog(parent, wxID_ANY, wxString::FromUTF8("关于 NSU 校园网"),
+    : wxDialog(parent, wxID_ANY, Tr("关于", "About"),
                wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE) {
+    const UiPalette pal = MakeUiPalette(wxSystemSettings::GetAppearance().IsDark());
+    SetBackgroundColour(pal.window);
+
     auto *outer = new wxBoxSizer(wxVERTICAL);
 
-    auto *title = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("NSU 校园网自动登录"));
-    wxFont tf = title->GetFont();
-    tf.SetPointSize(tf.GetPointSize() + 4);
-    tf.SetWeight(wxFONTWEIGHT_BOLD);
-    title->SetFont(tf);
-    outer->Add(title, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(22));
+    // 头部：与主页一致的 Logo + 大标题 + 副标题
+    auto *header = new wxBoxSizer(wxHORIZONTAL);
+    wxVector<wxBitmap> logo_bmps;
+    wxBitmap logo_b1(nsu_logo_xpm); logo_b1.SetScaleFactor(1.0); logo_bmps.push_back(logo_b1);
+    wxBitmap logo_b2(nsu_logo_xpm_2x); logo_b2.SetScaleFactor(2.0); logo_bmps.push_back(logo_b2);
+    wxBitmap logo_b3(nsu_logo_xpm_3x); logo_b3.SetScaleFactor(3.0); logo_bmps.push_back(logo_b3);
+    auto *logo = new wxStaticBitmap(this, wxID_ANY, wxBitmapBundle::FromBitmaps(logo_bmps),
+                                    wxDefaultPosition, FromDIP(wxSize(48, 48)));
+    header->Add(logo, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
 
-    auto *ver = new wxStaticText(
-        this, wxID_ANY,
-        wxString::Format(wxString::FromUTF8("v%s  ·  原作者：L1Xu4n  ·  跨平台重构：dabaizuihei"),
-                             NSU_VERSION));
-    ver->SetForegroundColour(wxSystemSettings::GetColour(wxSYS_COLOUR_GRAYTEXT));
-    outer->Add(ver, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+    auto *titles = new wxBoxSizer(wxVERTICAL);
+    auto *title = new UiLabel(this, wxID_ANY, wxString::FromUTF8("NSU-NetLogin"));
+    title->SetFont(AboutLabelFont(this, 7, true));
+    title->SetTextColors(pal.text, pal.window);
+    title->SetBackgroundColour(pal.window);
+    titles->Add(title, 0);
+    auto *subtitle = new UiLabel(this, wxID_ANY, Tr("校园网入网认证客户端", "Campus Network"));
+    subtitle->SetFont(AboutLabelFont(this, -1));
+    subtitle->SetTextColors(pal.muted, pal.window);
+    subtitle->SetBackgroundColour(pal.window);
+    titles->Add(subtitle, 0, wxTOP, FromDIP(1));
+    header->Add(titles, 1, wxALIGN_CENTER_VERTICAL);
+    outer->Add(header, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(14));
 
-    auto *license = new wxStaticText(
-        this, wxID_ANY,
-        wxString::FromUTF8("本程序是 NSU-NetLogin 的跨平台重构版本，保留原版全部校园网功能与作者署名。"
-                           "界面基于 wxWidgets 原生控件构建。"));
-    license->Wrap(FromDIP(440));
-    outer->Add(license, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(14));
+    // 信息卡片：三行干净键值
+    auto *card = new CardPanel(this);
+    card->ApplyPalette(pal);
+    auto *card_box = new wxBoxSizer(wxVERTICAL);
 
-    auto *repoLabel = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("项目仓库："));
-    outer->Add(repoLabel, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(14));
-    auto *repo = new wxTextCtrl(this, wxID_ANY, wxString::FromUTF8(NSU_REPOSITORY_URL), wxDefaultPosition,
-                               wxDefaultSize, wxTE_READONLY);
-    outer->Add(repo, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+    auto add_kv_row = [&](const wxString &key, const wxString &val, bool with_divider) {
+        if (with_divider) {
+            auto *div = new wxPanel(card, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(-1, 1)));
+            div->SetBackgroundColour(pal.border);
+            card_box->Add(div, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(8));
+        }
+        auto *row = new wxBoxSizer(wxHORIZONTAL);
+        auto *k = new UiLabel(card, wxID_ANY, key);
+        k->SetFont(AboutLabelFont(card, 0, true));
+        k->SetTextColors(pal.text, pal.card);
+        k->SetBackgroundColour(pal.card);
+        row->Add(k, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
+        row->AddStretchSpacer(1);
+        auto *v = new UiLabel(card, wxID_ANY, val);
+        v->SetFont(AboutLabelFont(card, -1));
+        v->SetTextColors(pal.muted, pal.card);
+        v->SetBackgroundColour(pal.card);
+        row->Add(v, 0, wxALIGN_CENTER_VERTICAL);
+        card_box->Add(row, 0, wxEXPAND);
+    };
 
-    auto *origLabel = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("原版项目："));
-    outer->Add(origLabel, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
-    auto *orig = new wxTextCtrl(this, wxID_ANY, wxString::FromUTF8(NSU_ORIGINAL_URL), wxDefaultPosition,
-                               wxDefaultSize, wxTE_READONLY);
-    outer->Add(orig, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+    add_kv_row(Tr("版本", "Version"), wxString::Format("v%s", NSU_VERSION), false);
+    add_kv_row(Tr("跨平台重构", "Cross-platform"), wxString::FromUTF8("dabaizuihei"), true);
+    add_kv_row(Tr("项目仓库", "Repository"), wxString::FromUTF8(NSU_REPOSITORY_URL), true);
 
-    auto *buttons = new wxBoxSizer(wxHORIZONTAL);
-    auto *copy = new wxButton(this, wxID_ANY, wxString::FromUTF8("复制仓库地址"));
-    auto *open = new wxButton(this, wxID_ANY, wxString::FromUTF8("打开 GitHub 仓库"));
-    auto *close = new wxButton(this, wxID_CANCEL, wxString::FromUTF8("关闭"));
-    buttons->Add(copy, 0, wxRIGHT, FromDIP(8));
-    buttons->Add(open, 0, wxRIGHT, FromDIP(8));
-    buttons->AddStretchSpacer(1);
-    buttons->Add(close, 0);
-    outer->Add(buttons, 0, wxEXPAND | wxALL, FromDIP(18));
+    auto *card_pad = new wxBoxSizer(wxVERTICAL);
+    card_pad->Add(card_box, 1, wxEXPAND | wxALL, FromDIP(12));
+    card->SetSizer(card_pad);
+    outer->Add(card, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
 
-    SetSizerAndFit(outer);
-    SetMinSize(FromDIP(wxSize(520, -1)));
-    Fit();
+    SetSizer(outer);
+    SetMinSize(FromDIP(wxSize(500, 240)));
+    wxSize best = GetBestSize();
+    if (best.x < FromDIP(500)) best.x = FromDIP(500);
+    SetClientSize(best);
+    Layout();
     CentreOnParent();
 
-    copy->Bind(wxEVT_BUTTON, &AboutDialog::OnCopy, this);
-    open->Bind(wxEVT_BUTTON, &AboutDialog::OnOpen, this);
-    close->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { EndModal(wxID_CANCEL); });
-    ApplyDialogTheme(this);
-}
-
-void AboutDialog::OnCopy(wxCommandEvent &evt) {
-    (void)evt;
-    if (wxTheClipboard->Open()) {
-        wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(NSU_REPOSITORY_URL)));
-        wxTheClipboard->Close();
-        wxMessageBox(wxString::FromUTF8("仓库地址已复制到剪贴板。"), wxString::FromUTF8("关于"),
-                     wxOK | wxICON_INFORMATION, this);
-    }
-}
-
-void AboutDialog::OnOpen(wxCommandEvent &evt) {
-    (void)evt;
-    if (!wxLaunchDefaultBrowser(wxString::FromUTF8(NSU_REPOSITORY_URL))) {
-        wxMessageBox(wxString::FromUTF8("无法打开默认浏览器，请手动访问：") +
-                         wxString::FromUTF8(NSU_REPOSITORY_URL),
-                     wxString::FromUTF8("打开失败"), wxOK | wxICON_WARNING, this);
-    }
 }
