@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=NSU Campus Network
+Name[zh_CN]=NSU 校园网
+Comment=Auto login for Chengdu Neusoft University campus network
+Comment[zh_CN]=成都东软学院校园网自动登录
+Exec=NSU-NetLogin
+Icon=nsu-netlogin
+Terminal=false
+Categories=Network;
+StartupNotify=false
+StartupWMClass=NSU-NetLogin
