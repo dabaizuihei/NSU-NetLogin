@@ -325,7 +325,7 @@ int nsu_autostart_set(int install) {
         char stage[256];
         to_utf8(task_stage ? task_stage : L"未知阶段", stage, sizeof(stage));
         snprintf(nsu_error, NSU_ERROR_CAP,
-                 "自启动操作失败：%s（0x%08lX）。请检查任务计划程序或安全软件的拦截记录。", stage,
+                 "自启动操作失败：%s（0x%08lX），请检查任务计划程序或安全软件的拦截记录", stage,
                  (unsigned long)task_error);
     }
     return ok;

@@ -4,10 +4,10 @@
 set -euo pipefail
 
 APP="${1:?path to NSU-NetLogin.app}"
-VERSION="${2:-2.0.0}"
+VERSION="${2:-2.1.0}"
 OUT_FILE="${3:-NSU-NetLogin-v${VERSION}-macos-universal.dmg}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SRC_ICON="$ROOT/app/assets/logo.png"
+SRC_ICON="$ROOT/packaging/assets/logo.png"
 
 if [ ! -d "$APP" ]; then
     echo "App bundle not found: $APP" >&2

@@ -1,7 +1,7 @@
 param(
     [string]$BuildDir = "build\Release",
-    [string]$Version = "2.0.0",
-    [string]$Output = "dist\NSU-NetLogin-v2.0.0-windows-x64-setup.exe"
+    [string]$Version = "2.1.0",
+    [string]$Output = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,10 +11,11 @@ $cliExe = Join-Path $root (Join-Path $BuildDir "nsu.exe")
 if (-not (Test-Path $appExe)) { throw "GUI executable not found: $appExe" }
 if (-not (Test-Path $cliExe)) { throw "CLI executable not found: $cliExe" }
 
+if (-not $Output) { $Output = "dist\NSU-NetLogin-v$Version-windows-x64-setup.exe" }
 $outFile = Join-Path $root $Output
 New-Item -ItemType Directory -Force (Split-Path $outFile -Parent) | Out-Null
 
-$icon = Join-Path $root "app\assets\nsu.ico"
+$icon = Join-Path $root "packaging\assets\nsu.ico"
 if (-not (Test-Path $icon)) { throw "Icon not found: $icon" }
 
 $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source

@@ -1,32 +1,61 @@
 /*
- * nsu — pure C command line client for NSU-NetLogin (no GUI toolkit dependency).
+ * nsu — pure C command line client for NSU-NetLogin (aligned with the GUI client).
+ * Shares the same data dir, default config.native and multi-account vault slots as GUI.
  */
+#ifdef _MSC_VER
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include "nsu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <windows.h>
+#ifndef _WIN32
+#include <sys/stat.h>
 #endif
 
+#define MAX_SLOTS 64
+#define MAX_NAMES 64
+
+typedef struct {
+    char slot_id[24];
+    char file[48];
+    NsuConfig cfg;
+    int loaded;
+} CliSlot;
+
+typedef struct {
+    char account[256];
+    char name[128];
+} CliNameMap;
+
+typedef struct {
+    char active[24];
+    CliSlot slots[MAX_SLOTS];
+    int slot_count;
+    CliNameMap names[MAX_NAMES];
+    int name_count;
+} CliVault;
+
 static void usage(void) {
-    printf("NSU-NetLogin 命令行工具 nsu %s\n"
+    printf("NSU-NetLogin CLI %s\n"
            "\n"
            "用法：nsu <命令> [选项]\n"
            "\n"
            "校园网：\n"
-           "  login   [--wired|--wifi]    上线（默认优先网线，双网卡可指定）\n"
-           "  logout  [--wired|--wifi]    下线所选网卡的本机会话\n"
-           "  status  [--wired|--wifi]    查询校园网会话状态（不改变连接）\n"
-           "  check                       只读检查校园网接口\n"
-           "  adapters                    列出物理网卡与 IPv4/MAC\n"
+           "  login   [--profile <槽位或序号>] [--package <完整套餐名>] [--kick|--no-kick] [--wait-phone]\n"
+           "                            上线（重新校验密码并连接，非校园网环境直接拒绝）\n"
+           "  logout  [--profile <槽位或序号>]  下线当前会话（无需本地账号配置）\n"
+           "  status  [--profile <槽位或序号>]  查询在线状态、姓名与套餐（无需本地账号配置）\n"
+           "  check                       检查是否处于校园网并测试认证接口\n"
+           "  plans   [--profile <槽位或序号>]  登录后列出该账号可用套餐\n"
+           "  adapters                    列出物理网卡与 IPv4/MAC（仅诊断用）\n"
            "\n"
-           "配置与自启：\n"
-           "  config show                 显示当前账号配置（不显示密码）\n"
-           "  config set --account <账号> --password <密码> [--provider 移动|联通|电信]\n"
-           "             [--package <完整套餐名>]\n"
+           "配置与自启（与图形界面共用多账号库）：\n"
+           "  config list                 列出全部已存账号配置与当前激活项\n"
+           "  config show [--profile <槽位>]  显示当前或指定账号配置（不显示密码）\n"
+           "  config set --account <账号> --password <密码> [--package <完整套餐名>]\n"
+           "             [--provider 移动|联通|电信] [--slot <槽位ID>]\n"
+           "  config use <槽位ID或序号>      切换激活账号（同步给图形界面）\n"
            "  autostart status|install|uninstall\n"
            "\n"
            "其他：\n"
@@ -36,146 +65,350 @@ static void usage(void) {
            nsu_version());
 }
 
-static int load_config(NsuConfig *c) {
-    if (nsu_config_load(c)) {
-        printf("账号：%s    运营商：%s", c->account, c->provider);
-        if (c->package[0])
-            printf("    套餐：%s", c->package);
-        printf("\n");
+/* ------------------------------------------------------------ slot helpers */
+
+static int slot_id_valid(const char *id) {
+    size_t i, n = strlen(id);
+    if (n == 0 || n > 20) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+            return 0;
+    }
+    return 1;
+}
+
+static void trim_inplace(char *s) {
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+}
+
+static const char *vault_name_for(const CliVault *v, const char *account) {
+    for (int i = 0; i < v->name_count; i++)
+        if (strcmp(v->names[i].account, account) == 0) return v->names[i].name;
+    return "";
+}
+
+static void profile_label(const CliVault *v, const NsuConfig *cfg, char *out, size_t cap) {
+    const char *name = vault_name_for(v, cfg->account);
+    const char *who = name[0] ? name : cfg->account;
+    if (cfg->package[0])
+        snprintf(out, cap, "%s  ·  %s", who, cfg->package);
+    else if (cfg->provider[0])
+        snprintf(out, cap, "%s  ·  %s", who, cfg->provider);
+    else
+        snprintf(out, cap, "%s", who);
+}
+
+static void vault_load(CliVault *v) {
+    memset(v, 0, sizeof(*v));
+    char path[1200];
+    nsu_data_path("accounts_index.ini", path, sizeof(path));
+    FILE *f = fopen(path, "rb");
+    char line[2048];
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "active=", 7) == 0) {
+                strncpy(v->active, line + 7, sizeof(v->active) - 1);
+                trim_inplace(v->active);
+            } else if (strncmp(line, "slot=", 5) == 0) {
+                char id[64];
+                strncpy(id, line + 5, sizeof(id) - 1);
+                trim_inplace(id);
+                if (!slot_id_valid(id) || v->slot_count >= MAX_SLOTS) continue;
+                int dup = 0;
+                for (int i = 0; i < v->slot_count; i++)
+                    if (strcmp(v->slots[i].slot_id, id) == 0) { dup = 1; break; }
+                if (!dup) {
+                    snprintf(v->slots[v->slot_count].slot_id, 24, "%s", id);
+                    v->slot_count++;
+                }
+            } else if (strncmp(line, "name=", 5) == 0 && v->name_count < MAX_NAMES) {
+                char body[1024];
+                strncpy(body, line + 5, sizeof(body) - 1);
+                body[sizeof(body) - 1] = '\0';
+                size_t bl = strlen(body);
+                while (bl > 0 && (body[bl - 1] == '\r' || body[bl - 1] == '\n')) body[--bl] = '\0';
+                char *tab = strchr(body, '\t');
+                if (tab) {
+                    *tab = '\0';
+                    if (body[0] && tab[1]) {
+                        snprintf(v->names[v->name_count].account, 256, "%s", body);
+                        snprintf(v->names[v->name_count].name, 128, "%s", tab + 1);
+                        v->name_count++;
+                    }
+                }
+            }
+        }
+        fclose(f);
+    }
+    /* Keep only slots whose encrypted config file loads, like the GUI vault loader */
+    int w = 0;
+    for (int i = 0; i < v->slot_count; i++) {
+        char fn[64];
+        snprintf(fn, sizeof(fn), "acct_%s.native", v->slots[i].slot_id);
+        NsuConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        if (nsu_config_load_named(fn, &cfg)) {
+            snprintf(v->slots[w].slot_id, 24, "%s", v->slots[i].slot_id);
+            snprintf(v->slots[w].file, sizeof(v->slots[w].file), "%s", fn);
+            v->slots[w].cfg = cfg;
+            v->slots[w].loaded = 1;
+            w++;
+        }
+    }
+    for (int i = w; i < v->slot_count; i++)
+        nsu_secure_zero(&v->slots[i].cfg, sizeof(NsuConfig));
+    v->slot_count = w;
+    if (!slot_id_valid(v->active)) v->active[0] = '\0';
+    int active_found = 0;
+    for (int i = 0; i < v->slot_count; i++)
+        if (strcmp(v->slots[i].slot_id, v->active) == 0) active_found = 1;
+    if (!active_found && v->slot_count > 0) snprintf(v->active, sizeof(v->active), "%s", v->slots[0].slot_id);
+}
+
+static void vault_save_index(const CliVault *v) {
+    const char *slots[MAX_SLOTS], *na[MAX_NAMES], *nv[MAX_NAMES];
+    int ns = 0, nn = 0;
+    for (int i = 0; i < v->slot_count && i < MAX_SLOTS; i++) slots[ns++] = v->slots[i].slot_id;
+    for (int i = 0; i < v->name_count && i < MAX_NAMES; i++) {
+        if (v->names[i].name[0]) { na[nn] = v->names[i].account; nv[nn] = v->names[i].name; nn++; }
+    }
+    (void)nsu_vault_save_index(v->active, slots, ns, na, nv, nn);
+}
+
+static int vault_find_ref(const CliVault *v, const char *ref) {
+    if (!ref || !ref[0]) return -1;
+    /* Exact slot_id */
+    for (int i = 0; i < v->slot_count; i++)
+        if (strcmp(v->slots[i].slot_id, ref) == 0) return i;
+    /* 1-based index in config list */
+    char *end = NULL;
+    long num = strtol(ref, &end, 10);
+    if (end && *end == '\0' && num >= 1 && num <= v->slot_count)
+        return (int)(num - 1);
+    /* Account number match (first slot of that account) */
+    for (int i = 0; i < v->slot_count; i++)
+        if (strcmp(v->slots[i].cfg.account, ref) == 0) return i;
+    return -1;
+}
+
+static int load_target_config(const char *profile_ref, NsuConfig *c, CliVault *v_out) {
+    CliVault local;
+    CliVault *v = v_out ? v_out : &local;
+    memset(c, 0, sizeof(*c));
+    vault_load(v);
+    if (profile_ref && profile_ref[0]) {
+        int idx = vault_find_ref(v, profile_ref);
+        if (idx < 0) {
+            fprintf(stderr, "找不到指定账号配置：%s（可用 nsu config list 查看）\n", profile_ref);
+            return 0;
+        }
+        *c = v->slots[idx].cfg;
         return 1;
     }
-    fprintf(stderr, "尚未配置账号，请先运行：nsu config set --account <账号> --password <密码> --provider 移动\n");
+    if (nsu_config_load(c)) return 1;
+    for (int i = 0; i < v->slot_count; i++) {
+        if (strcmp(v->slots[i].slot_id, v->active) == 0) {
+            *c = v->slots[i].cfg;
+            return 1;
+        }
+    }
     return 0;
 }
 
-static int pick_adapter(const NsuLinks *links, int choice, NsuAdapter *selected, NsuAdapter *other) {
-    memset(other, 0, sizeof(*other));
-    if (choice == 2) {
+static void make_slot_id(char *out, size_t cap) {
+    static unsigned counter = 0;
+    unsigned long long t = (unsigned long long)nsu_tick_ms() + (++counter);
+    snprintf(out, cap, "%llx", t);
+}
+
+static int ui_pref_kick_on_full(void) {
+    char path[1200];
+    nsu_data_path("ui_prefs.ini", path, sizeof(path));
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char line[256];
+    int kick = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "kick_on_full=", 13) == 0) {
+            kick = atoi(line + 13) ? 1 : 0;
+            break;
+        }
+    }
+    fclose(f);
+    return kick;
+}
+
+/* ------------------------------------------------------------ net helpers */
+
+static int pick_bind_adapter(const NsuLinks *links, int choice, NsuAdapter *selected) {
+    memset(selected, 0, sizeof(*selected));
+    if (choice == 2 && links->wifi.index) {
         *selected = links->wifi;
-        *other = links->wired;
-    } else if (choice == 1) {
+    } else if (choice == 1 && links->wired.index) {
         *selected = links->wired;
-        *other = links->wifi;
-    } else {
-        *selected = links->wired.index ? links->wired : links->wifi;
-        *other = links->wired.index ? links->wifi : links->wired;
+    } else if (!nsu_pick_route_adapter(links, selected)) {
+        if (links->wired.index) *selected = links->wired;
+        else if (links->wifi.index) *selected = links->wifi;
     }
     return selected->index != 0;
 }
 
-static void print_adapters(const NsuLinks *links) {
-    const NsuAdapter *items[2] = {&links->wired, &links->wifi};
-    const char *names[2] = {"网线", "Wi-Fi"};
-    const int up[2] = {links->wired_connected, links->wifi_connected};
-    for (int i = 0; i < 2; i++) {
-        const NsuAdapter *a = items[i];
-        if (a->index)
-            printf("%s：已连接  %s  IP %s  MAC %s  接口 %s\n", names[i], up[i] ? "链路正常" : "链路未就绪", a->ip,
-                   a->mac, a->name[0] ? a->name : "-");
-        else if (up[i])
-            printf("%s：等待 IPv4 地址\n", names[i]);
-        else
-            printf("%s：未连接\n", names[i]);
+static int check_campus_env(const NsuAdapter *ad) {
+    if (!nsu_campus_probe(ad)) {
+        printf("非校园网环境\n");
+        fflush(stdout);
+        return 0;
     }
+    return 1;
 }
 
-static void progress_printer(int stage) {
-    static int last = -1;
-    if (stage == last)
-        return;
-    last = stage;
-    if (stage == NSU_STAGE_CHECKING)
-        printf("正在检查校园网连接……\n"), fflush(stdout);
-    else if (stage == NSU_STAGE_WAITING)
-        printf("等待 Wi-Fi 或网线连接（最多约 3 分钟）……\n"), fflush(stdout);
-    else if (stage == NSU_STAGE_READY)
-        printf("校园网已就绪，正在登录……\n"), fflush(stdout);
-}
-
-static int parse_adapter_flag(int argc, char **argv, int start) {
+static int parse_flags(int argc, char **argv, int start, const char **profile, const char **package,
+                       int *adapter_choice, int *kick_override, int *wait_phone, int *err) {
+    *err = 0;
     for (int i = start; i < argc; i++) {
-        if (!strcmp(argv[i], "--wired"))
-            return 1;
-        if (!strcmp(argv[i], "--wifi"))
-            return 2;
+        const char *a = argv[i];
+        if (!strcmp(a, "--wired")) {
+            *adapter_choice = 1;
+        } else if (!strcmp(a, "--wifi")) {
+            *adapter_choice = 2;
+        } else if (!strcmp(a, "--kick")) {
+            *kick_override = 1;
+        } else if (!strcmp(a, "--no-kick")) {
+            *kick_override = 0;
+        } else if (!strcmp(a, "--wait-phone")) {
+            *wait_phone = 1;
+        } else if (!strcmp(a, "--profile") && i + 1 < argc) {
+            *profile = argv[++i];
+        } else if (!strncmp(a, "--profile=", 10)) {
+            *profile = a + 10;
+        } else if (!strcmp(a, "--package") && i + 1 < argc) {
+            *package = argv[++i];
+        } else if (!strncmp(a, "--package=", 10)) {
+            *package = a + 10;
+        } else {
+            fprintf(stderr, "未知或参数不完整的选项：%s\n", a);
+            *err = 1;
+            return 0;
+        }
     }
+    return 1;
+}
+
+static int resolve_package_if_needed(NsuConfig *c, const char *override_package,
+                                     const NsuAdapter *bind_ad) {
+    (void)bind_ad;
+    if (override_package && override_package[0]) {
+        if (strlen(override_package) >= sizeof(c->package)) {
+            fprintf(stderr, "套餐名称过长\n");
+            return 0;
+        }
+        strncpy(c->package, override_package, sizeof(c->package) - 1);
+        c->package[sizeof(c->package) - 1] = '\0';
+    }
+    if (c->package[0]) return 1;
+
+    /* Fetch KXTC packages from a fresh password Login (never OpenNet/CloseNet) */
+    char pkgs[64][512];
+    int count = 0;
+    NsuSessionState st;
+    memset(&st, 0, sizeof(st));
+    int r = nsu_login_list_packages(c, pkgs, 64, &count, &st);
+    if (r != NSU_RESULT_OK) {
+        fprintf(stderr, "%s\n", nsu_error);
+        return 0;
+    }
+    int match_idx[64], match_n = 0;
+    for (int i = 0; i < count; i++) {
+        if (!c->provider[0] || strstr(pkgs[i], c->provider))
+            match_idx[match_n++] = i;
+    }
+    if (match_n == 1) {
+        strncpy(c->package, pkgs[match_idx[0]], sizeof(c->package) - 1);
+        c->package[sizeof(c->package) - 1] = '\0';
+        printf("自动选择套餐：%s\n", c->package);
+        return 1;
+    }
+    if (match_n == 0) {
+        fprintf(stderr, "账号下没有可匹配的套餐，以下是该账号全部套餐：\n");
+    } else {
+        fprintf(stderr, "存在多个可匹配套餐，请用 --package 指定完整套餐名后重试：\n");
+    }
+    for (int i = 0; i < count; i++) fprintf(stderr, "  %s\n", pkgs[i]);
     return 0;
 }
 
-static int cmd_login(int argc, char **argv, int disconnect) {
+static void print_login_ok(const NsuSessionState *st) {
+    if (st && st->name[0])
+        printf("已上线：%s", st->name);
+    else
+        printf("已上线");
+    if (st && st->package[0])
+        printf(" · %s", st->package);
+    printf("\n");
+}
+
+static int cmd_login(int argc, char **argv) {
     NsuConfig c;
     NsuLinks links;
-    NsuAdapter selected, other;
+    NsuAdapter bind_ad;
     NsuSessionState state;
-    int choice = parse_adapter_flag(argc, argv, 2);
-    int r;
-    memset(&c, 0, sizeof(c));
-    if (!load_config(&c))
+    const char *profile = NULL, *package = NULL;
+    int adapter_choice = 0, kick_override = -1, wait_phone = 0, err = 0;
+    if (!parse_flags(argc, argv, 2, &profile, &package, &adapter_choice, &kick_override, &wait_phone, &err))
+        return 1;
+    if (!load_target_config(profile, &c, NULL)) {
+        if (!profile)
+            fprintf(stderr, "尚未配置账号，请先运行：nsu config set --account <账号> --password <密码>，或在图形界面中保存\n");
+        nsu_secure_zero(&c, sizeof(c));
         return 2;
-    if (!nsu_network_links(&links)) {
-        fprintf(stderr, "无法读取网卡状态，请稍后重试。\n");
+    }
+    memset(&links, 0, sizeof(links));
+    memset(&bind_ad, 0, sizeof(bind_ad));
+    int have_link = nsu_network_links(&links) != 0 && pick_bind_adapter(&links, adapter_choice, &bind_ad);
+    (void)have_link;
+    if (!check_campus_env(bind_ad.index ? &bind_ad : NULL)) {
+        nsu_secure_zero(&c, sizeof(c));
         return 1;
     }
-    print_adapters(&links);
-    if (!pick_adapter(&links, choice, &selected, &other)) {
-        fprintf(stderr, "%s\n", disconnect ? "所选网卡尚未连接，无法确认下线目标。" : "尚未连接校园网 Wi-Fi 或网线，无法上线。");
+    if (!resolve_package_if_needed(&c, package, &bind_ad)) {
+        nsu_secure_zero(&c, sizeof(c));
         return 1;
     }
-    printf("使用%s网卡 %s（IP %s，MAC %s）\n", choice == 2 ? " Wi-Fi " : (selected.name[0] && choice == 1 ? "网线" : (links.wifi.index && !links.wired.index ? " Wi-Fi " : "网线 ")),
-           selected.name[0] ? selected.name : "-", selected.ip, selected.mac);
-    printf("正在%s……\n", disconnect ? "下线" : "上线");
+
+    int kick = kick_override >= 0 ? kick_override : ui_pref_kick_on_full();
+    nsu_set_kick_on_full(kick);
+    printf("正在上线……\n");
     fflush(stdout);
-    r = nsu_connect(&c, disconnect ? NSU_ACTION_DISCONNECT : NSU_ACTION_CONNECT,
-                    disconnect ? NULL : progress_printer, &selected, &other, &state);
-    if (r == 0) {
-        if (disconnect)
-            printf("已确认下线。自动重连不会由命令行保持；需要时请重新运行 nsu login。\n");
-        else {
-            printf("上线成功：可以正常使用网络了。\n");
-            nsu_log_write("命令行上线成功。");
+    /* Same action as GUI manual 上线/重新上线: fresh Login with password check, never cached online shortcut */
+    int r = nsu_connect(&c, NSU_ACTION_RELOGIN, NULL, bind_ad.index ? &bind_ad : NULL, NULL, &state);
+    if (r == NSU_RESULT_PHONE && wait_phone) {
+        uint64_t deadline = nsu_tick_ms() + 600000;
+        printf("需要电话验证：请先完成运营商电话或验证码验证，程序将每 8 秒自动重试上线（最长 10 分钟）\n");
+        fflush(stdout);
+        while (nsu_tick_ms() < deadline) {
+            nsu_sleep_ms(8000);
+            r = nsu_connect(&c, NSU_ACTION_CONNECT, NULL, bind_ad.index ? &bind_ad : NULL, NULL, &state);
+            if (r == NSU_RESULT_OK) break;
+            if (r != NSU_RESULT_PHONE) {
+                fprintf(stderr, "%s\n", nsu_error);
+                break;
+            }
+            printf("电话验证尚未生效，8 秒后重试……\n");
+            fflush(stdout);
         }
+    }
+    if (r == NSU_RESULT_OK) {
+        printf("上线成功\n");
+        print_login_ok(&state);
+        nsu_log_write("命令行上线成功");
     } else if (r == NSU_RESULT_PHONE) {
-        printf("%s\n", nsu_error);
-        nsu_log_write("校园网要求电话验证，自动操作已暂停。");
-    } else {
-        fprintf(stderr, "%s\n", nsu_error);
-        nsu_log_write(nsu_error);
-    }
-    nsu_secure_zero(&c, sizeof(c));
-    return r;
-}
-
-static int cmd_status(int argc, char **argv) {
-    NsuConfig c;
-    NsuLinks links;
-    NsuAdapter selected, other;
-    NsuSessionState state;
-    int choice = parse_adapter_flag(argc, argv, 2);
-    int r;
-    memset(&c, 0, sizeof(c));
-    memset(&state, 0, sizeof(state));
-    if (!load_config(&c))
-        return 2;
-    if (!nsu_network_links(&links)) {
-        fprintf(stderr, "无法读取网卡状态，请稍后重试。\n");
-        return 1;
-    }
-    print_adapters(&links);
-    if (!pick_adapter(&links, choice, &selected, &other)) {
-        printf("校园网：未连接网络。\n");
-        return 1;
-    }
-    r = nsu_connect(&c, NSU_ACTION_INSPECT, NULL, &selected, &other, &state);
-    if (r == 0) {
-        const char *names[2] = {"网线", "Wi-Fi"};
-        int sel_kind = (&selected == &links.wifi || (choice == 2 && selected.index == links.wifi.index) ||
-                        (choice == 0 && !links.wired.index)) ? 1 : 0;
-        printf("校园网状态：%s（%s）%s\n", state.selected == 1 ? "已上线" : "未上线", names[sel_kind],
-               selected.index ? "" : " · 无可用网卡");
-        if (other.index)
-            printf("另一网卡（%s）：%s\n", names[1 - sel_kind], state.other == 1 ? "本机会话在线" : "本机未上线");
-    } else if (r == NSU_RESULT_PHONE) {
-        printf("%s\n", nsu_error);
+        fprintf(stderr, "需要电话验证：请完成运营商电话或验证码验证后重试（可加 --wait-phone 自动等待重试）\n");
     } else {
         fprintf(stderr, "%s\n", nsu_error);
     }
@@ -183,63 +416,202 @@ static int cmd_status(int argc, char **argv) {
     return r;
 }
 
-static int cmd_check(void) {
+static int cmd_logout(int argc, char **argv) {
     NsuConfig c;
     NsuLinks links;
-    NsuAdapter selected, other;
+    NsuAdapter bind_ad;
     NsuSessionState state;
-    int r;
-    memset(&c, 0, sizeof(c));
-    if (!load_config(&c))
+    const char *profile = NULL, *package = NULL;
+    int adapter_choice = 0, kick_override = -1, wait_phone = 0, err = 0;
+    if (!parse_flags(argc, argv, 2, &profile, &package, &adapter_choice, &kick_override, &wait_phone, &err))
+        return 1;
+    /* Logout works without any saved credentials: CloseNet only needs the portal session IP. */
+    if (!load_target_config(profile, &c, NULL) && profile && profile[0]) {
+        nsu_secure_zero(&c, sizeof(c));
         return 2;
-    if (!nsu_network_links(&links)) {
-        fprintf(stderr, "无法读取网卡状态，请稍后重试。\n");
+    }
+    memset(&links, 0, sizeof(links));
+    memset(&bind_ad, 0, sizeof(bind_ad));
+    nsu_network_links(&links);
+    pick_bind_adapter(&links, adapter_choice, &bind_ad);
+    if (!check_campus_env(bind_ad.index ? &bind_ad : NULL)) {
+        nsu_secure_zero(&c, sizeof(c));
         return 1;
     }
-    if (!pick_adapter(&links, 0, &selected, &other)) {
-        fprintf(stderr, "尚未连接校园网 Wi-Fi 或网线。\n");
-        return 1;
-    }
-    r = nsu_connect(&c, NSU_ACTION_CHECK_ONLY, NULL, &selected, &other, &state);
-    if (r == 0)
-        printf("校园网接口检查通过。\n");
+    nsu_set_kick_on_full(0);
+    int r = nsu_connect(&c, NSU_ACTION_DISCONNECT, NULL, bind_ad.index ? &bind_ad : NULL, NULL, &state);
+    if (r == NSU_RESULT_OK)
+        printf("已下线\n");
     else
         fprintf(stderr, "%s\n", nsu_error);
     nsu_secure_zero(&c, sizeof(c));
     return r;
 }
 
-static int cmd_adapters(void) {
+static int cmd_status(int argc, char **argv) {
     NsuLinks links;
-    if (!nsu_network_links(&links)) {
-        fprintf(stderr, "无法读取网卡状态。\n");
+    NsuAdapter bind_ad;
+    NsuSessionState state;
+    NsuConfig dummy;
+    const char *profile = NULL, *package = NULL;
+    int adapter_choice = 0, kick_override = -1, wait_phone = 0, err = 0;
+    if (!parse_flags(argc, argv, 2, &profile, &package, &adapter_choice, &kick_override, &wait_phone, &err))
         return 1;
+    (void)profile;
+    memset(&dummy, 0, sizeof(dummy));
+    memset(&state, 0, sizeof(state));
+    memset(&links, 0, sizeof(links));
+    memset(&bind_ad, 0, sizeof(bind_ad));
+    nsu_network_links(&links);
+    pick_bind_adapter(&links, adapter_choice, &bind_ad);
+    if (!check_campus_env(bind_ad.index ? &bind_ad : NULL))
+        return 1;
+    /* Pure read-only inspect: Check + GetInfo only, needs no account/password */
+    int r = nsu_connect(&dummy, NSU_ACTION_INSPECT, NULL, bind_ad.index ? &bind_ad : NULL, NULL, &state);
+    if (r != NSU_RESULT_OK) {
+        fprintf(stderr, "%s\n", nsu_error);
+        return r;
     }
-    print_adapters(&links);
+    printf("状态：%s\n", state.selected == 1 ? "已上线" : (state.selected == 0 ? "未上线" : "未知"));
+    if (state.name[0]) printf("姓名：%s\n", state.name);
+    if (state.package[0]) printf("套餐：%s\n", state.package);
     return 0;
 }
 
-static int cmd_config_show(void) {
+static int cmd_check(void) {
+    NsuLinks links;
+    NsuAdapter bind_ad;
+    NsuSessionState state;
+    NsuConfig dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    memset(&state, 0, sizeof(state));
+    memset(&links, 0, sizeof(links));
+    memset(&bind_ad, 0, sizeof(bind_ad));
+    nsu_network_links(&links);
+    pick_bind_adapter(&links, 0, &bind_ad);
+    if (!check_campus_env(bind_ad.index ? &bind_ad : NULL))
+        return 1;
+    int r = nsu_connect(&dummy, NSU_ACTION_CHECK_ONLY, NULL, bind_ad.index ? &bind_ad : NULL, NULL, &state);
+    if (r == 0)
+        printf("校园网接口检查通过\n");
+    else
+        fprintf(stderr, "%s\n", nsu_error);
+    return r;
+}
+
+static int cmd_plans(int argc, char **argv) {
+    const char *profile = NULL, *package = NULL;
+    int adapter_choice = 0, kick_override = -1, wait_phone = 0, err = 0;
+    if (!parse_flags(argc, argv, 2, &profile, &package, &adapter_choice, &kick_override, &wait_phone, &err))
+        return 1;
     NsuConfig c;
-    if (!load_config(&c)) {
+    if (!load_target_config(profile, &c, NULL)) {
+        if (!profile) fprintf(stderr, "尚未配置账号\n");
         nsu_secure_zero(&c, sizeof(c));
         return 2;
     }
+    NsuLinks links;
+    NsuAdapter bind_ad;
+    memset(&links, 0, sizeof(links));
+    memset(&bind_ad, 0, sizeof(bind_ad));
+    nsu_network_links(&links);
+    pick_bind_adapter(&links, adapter_choice, &bind_ad);
+    if (!check_campus_env(bind_ad.index ? &bind_ad : NULL)) {
+        nsu_secure_zero(&c, sizeof(c));
+        return 1;
+    }
+    char pkgs[64][512];
+    int count = 0;
+    NsuSessionState st;
+    memset(&st, 0, sizeof(st));
+    int r = nsu_login_list_packages(&c, pkgs, 64, &count, &st);
+    if (r != NSU_RESULT_OK) {
+        fprintf(stderr, "%s\n", nsu_error);
+        nsu_secure_zero(&c, sizeof(c));
+        return r;
+    }
+    if (count == 0) {
+        printf("该账号未查询到可用套餐\n");
+    } else {
+        printf("可用套餐（共 %d 个）：\n", count);
+        for (int i = 0; i < count; i++)
+            printf("  %d. %s\n", i + 1, pkgs[i]);
+    }
+    nsu_secure_zero(&c, sizeof(c));
+    return 0;
+}
+
+static int cmd_adapters(void) {
+    NsuLinks links;
+    memset(&links, 0, sizeof(links));
+    if (!nsu_network_links(&links)) {
+        fprintf(stderr, "无法读取网卡状态\n");
+        return 1;
+    }
+    const NsuAdapter *items[2] = {&links.wired, &links.wifi};
+    const char *names[2] = {"网线", "Wi-Fi"};
+    const int up[2] = {links.wired_connected, links.wifi_connected};
+    for (int i = 0; i < 2; i++) {
+        const NsuAdapter *a = items[i];
+        if (a->index)
+            printf("%s：%s  IP %s  MAC %s  接口 %s\n", names[i], up[i] ? "链路正常" : "链路未就绪",
+                   a->ip, a->mac, a->name[0] ? a->name : "-");
+        else if (up[i])
+            printf("%s：等待 IPv4 地址\n", names[i]);
+        else
+            printf("%s：未连接\n", names[i]);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------ config */
+
+static int cmd_config_list(void) {
+    CliVault v;
+    vault_load(&v);
+    if (v.slot_count == 0) {
+        printf("尚未保存任何账号槽位\n");
+        return 0;
+    }
+    for (int i = 0; i < v.slot_count; i++) {
+        char label[800];
+        profile_label(&v, &v.slots[i].cfg, label, sizeof(label));
+        int is_active = strcmp(v.slots[i].slot_id, v.active) == 0;
+        printf("[%c] %d  %s\n", is_active ? '*' : ' ', i + 1, label);
+    }
+    return 0;
+}
+
+static int cmd_config_show(const char *profile) {
+    NsuConfig c;
+    CliVault v;
+    if (!load_target_config(profile, &c, &v)) {
+        if (!profile) fprintf(stderr, "尚未配置账号\n");
+        nsu_secure_zero(&c, sizeof(c));
+        return 2;
+    }
+    printf("账号：%s\n", c.account);
+    const char *nm = vault_name_for(&v, c.account);
+    if (nm[0]) printf("姓名：%s\n", nm);
+    if (c.package[0]) printf("套餐：%s\n", c.package);
+    else if (c.provider[0]) printf("运营商：%s\n", c.provider);
     printf("密码：已加密保存（不回显）\n");
     nsu_secure_zero(&c, sizeof(c));
     return 0;
 }
 
+static int provider_valid_or_empty(const char *p) {
+    return !p[0] || !strcmp(p, "移动") || !strcmp(p, "联通") || !strcmp(p, "电信");
+}
+
 static int cmd_config_set(int argc, char **argv) {
-    NsuConfig c;
-    int have = nsu_config_load(&c);
-    char old_account[256] = "";
-    if (have)
-        strncpy(old_account, c.account, sizeof(old_account) - 1);
-    char account[256] = "", password[256] = "", provider[16] = "", package[512] = "";
-    int account_set = 0, password_set = 0, provider_set = 0, package_set = 0;
-    if (!have)
-        memset(&c, 0, sizeof(c));
+    NsuConfig def_cfg;
+    memset(&def_cfg, 0, sizeof(def_cfg));
+    int have_def = nsu_config_load(&def_cfg);
+    char account[256] = "", password[256] = "", provider[16] = "", package[512] = "", slot_arg[32] = "";
+    int account_set = 0, password_set = 0, slot_set = 0;
+    (void)have_def;
+
     for (int i = 3; i < argc; i++) {
         const char *arg = argv[i];
         const char *val = NULL;
@@ -247,8 +619,7 @@ static int cmd_config_set(int argc, char **argv) {
         const char *eq = strchr(arg, '=');
         if (!strncmp(arg, "--", 2) && eq) {
             size_t klen = (size_t)(eq - arg);
-            if (klen >= sizeof(key))
-                klen = sizeof(key) - 1;
+            if (klen >= sizeof(key)) klen = sizeof(key) - 1;
             memcpy(key, arg, klen);
             key[klen] = '\0';
             val = eq + 1;
@@ -256,101 +627,177 @@ static int cmd_config_set(int argc, char **argv) {
             strncpy(key, arg, sizeof(key) - 1);
             key[sizeof(key) - 1] = '\0';
             if (i + 1 >= argc) {
-                fprintf(stderr, "选项 %s 缺少参数。\n", key);
+                fprintf(stderr, "选项 %s 缺少参数\n", key);
                 return 1;
             }
             val = argv[++i];
         }
-        if (!strcmp(key, "--account")) {
-            strncpy(account, val, sizeof(account) - 1);
-            account[sizeof(account) - 1] = '\0';
-            account_set = 1;
-        } else if (!strcmp(key, "--password")) {
-            strncpy(password, val, sizeof(password) - 1);
-            password[sizeof(password) - 1] = '\0';
-            password_set = 1;
-        } else if (!strcmp(key, "--provider")) {
-            strncpy(provider, val, sizeof(provider) - 1);
-            provider[sizeof(provider) - 1] = '\0';
-            provider_set = 1;
-        } else if (!strcmp(key, "--package")) {
-            strncpy(package, val, sizeof(package) - 1);
-            package[sizeof(package) - 1] = '\0';
-            package_set = 1;
-        } else {
+        if (!strcmp(key, "--account")) { strncpy(account, val, 255); account_set = 1; }
+        else if (!strcmp(key, "--password")) { strncpy(password, val, 255); password_set = 1; }
+        else if (!strcmp(key, "--provider")) { strncpy(provider, val, 15); }
+        else if (!strcmp(key, "--package")) { strncpy(package, val, 511); }
+        else if (!strcmp(key, "--slot")) { strncpy(slot_arg, val, 31); slot_set = 1; }
+        else {
             fprintf(stderr, "未知选项：%s\n", key);
-            nsu_secure_zero(&c, sizeof(c));
             return 1;
         }
     }
-    if (account_set) {
-        if (!account[0]) {
-            fprintf(stderr, "账号不能为空。\n");
-            return 1;
-        }
-        if (have && old_account[0] && strcmp(account, old_account) != 0 && !(password_set && password[0])) {
-            fprintf(stderr, "更换账号时必须同时通过 --password 指定新密码。\n");
-            nsu_secure_zero(&c, sizeof(c));
-            nsu_secure_zero(&password, sizeof(password));
-            return 1;
-        }
-        nsu_secure_zero(c.account, sizeof(c.account));
-        strncpy(c.account, account, sizeof(c.account) - 1);
+    if (!account_set) {
+        if (have_def && def_cfg.account[0]) strncpy(account, def_cfg.account, sizeof(account) - 1);
+        else { fprintf(stderr, "请通过 --account 指定非空校园网账号\n"); nsu_secure_zero(&def_cfg, sizeof(def_cfg)); return 1; }
     }
-    if (!c.account[0]) {
-        fprintf(stderr, "请通过 --account 指定校园网账号。\n");
+    /* Only inherit provider/package from default config when editing the same account */
+    if (have_def && strcmp(def_cfg.account, account) == 0) {
+        int has_p_flag = 0, has_pkg_flag = 0;
+        for (int i = 3; i < argc; i++) {
+            if (!strncmp(argv[i], "--provider", 10)) has_p_flag = 1;
+            if (!strncmp(argv[i], "--package", 9)) has_pkg_flag = 1;
+        }
+        if (!has_p_flag) strncpy(provider, def_cfg.provider, sizeof(provider) - 1);
+        if (!has_pkg_flag) strncpy(package, def_cfg.package, sizeof(package) - 1);
+    }
+    nsu_secure_zero(&def_cfg, sizeof(def_cfg));
+    if (!provider_valid_or_empty(provider)) {
+        fprintf(stderr, "--provider 只能为 移动、联通、电信 或留空\n");
         return 1;
     }
+    if (slot_set && !slot_id_valid(slot_arg)) {
+        fprintf(stderr, "--slot 只能包含 1-20 位字母或数字\n");
+        return 1;
+    }
+
+    NsuConfig target;
+    memset(&target, 0, sizeof(target));
+    target.version = 1;
+    strncpy(target.account, account, sizeof(target.account) - 1);
+    strncpy(target.provider, provider, sizeof(target.provider) - 1);
+    strncpy(target.package, package, sizeof(target.package) - 1);
+
+    CliVault v;
+    vault_load(&v);
     if (password_set && password[0]) {
-        nsu_secure_zero(c.password, sizeof(c.password));
-        strncpy(c.password, password, sizeof(c.password) - 1);
-    } else if (!c.password[0]) {
-        fprintf(stderr, "更换账号或首次配置时必须通过 --password 指定密码。\n");
-        nsu_secure_zero(&c, sizeof(c));
-        return 1;
+        strncpy(target.password, password, sizeof(target.password) - 1);
+    } else {
+        /* Reuse saved password from the matching slot or default config */
+        NsuConfig saved;
+        int got = 0;
+        memset(&saved, 0, sizeof(saved));
+        if (nsu_config_load(&saved) && !strcmp(saved.account, target.account)) got = 1;
+        if (!got) {
+            for (int i = 0; i < v.slot_count; i++) {
+                if (!strcmp(v.slots[i].cfg.account, target.account)) {
+                    saved = v.slots[i].cfg;
+                    got = 1;
+                    break;
+                }
+            }
+        }
+        if (!got || !saved.password[0]) {
+            fprintf(stderr, "首次配置该账号时必须通过 --password 指定密码\n");
+            return 1;
+        }
+        strncpy(target.password, saved.password, sizeof(target.password) - 1);
+        nsu_secure_zero(&saved, sizeof(saved));
     }
-    if (provider_set) {
-        nsu_secure_zero(c.provider, sizeof(c.provider));
-        strncpy(c.provider, provider, sizeof(c.provider) - 1);
-    } else if (!c.provider[0]) {
-        strncpy(c.provider, "移动", sizeof(c.provider) - 1);
-    }
-    if (package_set) {
-        nsu_secure_zero(c.package, sizeof(c.package));
-        strncpy(c.package, package, sizeof(c.package) - 1);
-    }
-    c.version = 1;
-    if (!nsu_config_save(&c)) {
+
+    /* Save default config (shared with GUI active config) */
+    if (!nsu_config_save(&target)) {
         fprintf(stderr, "%s\n", nsu_error);
-        nsu_secure_zero(&c, sizeof(c));
+        nsu_secure_zero(&target, sizeof(target));
         return 1;
     }
+
+    /* Upsert matching vault slot (same account+provider+package as GUI ConfigSameProfile) */
+    int slot_idx = -1;
+    for (int i = 0; i < v.slot_count; i++) {
+        if (!strcmp(v.slots[i].cfg.account, target.account) &&
+            !strcmp(v.slots[i].cfg.provider, target.provider) &&
+            !strcmp(v.slots[i].cfg.package, target.package)) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0 && slot_set) slot_idx = vault_find_ref(&v, slot_arg);
+
+    if (slot_idx < 0) {
+        if (v.slot_count < MAX_SLOTS) {
+            char new_id[24];
+            do {
+                make_slot_id(new_id, sizeof(new_id));
+                int dup = 0;
+                for (int i = 0; i < v.slot_count; i++)
+                    if (!strcmp(v.slots[i].slot_id, new_id)) dup = 1;
+                if (!dup) break;
+            } while (1);
+            snprintf(v.slots[v.slot_count].slot_id, 24, "%s", new_id);
+            snprintf(v.slots[v.slot_count].file, sizeof(v.slots[v.slot_count].file),
+                     "acct_%s.native", new_id);
+            v.slot_count++;
+            slot_idx = v.slot_count - 1;
+        }
+    }
+    if (slot_idx >= 0) {
+        snprintf(slot_arg, sizeof(slot_arg), "%s", v.slots[slot_idx].slot_id);
+        snprintf(v.slots[slot_idx].file, sizeof(v.slots[slot_idx].file), "acct_%s.native", slot_arg);
+        v.slots[slot_idx].cfg = target;
+        v.slots[slot_idx].loaded = 1;
+        nsu_config_save_named(v.slots[slot_idx].file, &target);
+        snprintf(v.active, sizeof(v.active), "%s", slot_arg);
+    }
+    vault_save_index(&v);
     nsu_reset_session();
-    nsu_secure_zero(&password, sizeof(password));
-    nsu_secure_zero(&c, sizeof(c));
-    printf("账号配置已加密保存。\n");
+    nsu_secure_zero(&target, sizeof(target));
+    printf("账号配置已加密保存并设为当前激活配置\n");
+    return 0;
+}
+
+static int cmd_config_use(const char *ref) {
+    if (!ref || !ref[0]) {
+        fprintf(stderr, "用法：nsu config use <槽位ID或序号>\n");
+        return 1;
+    }
+    CliVault v;
+    vault_load(&v);
+    int idx = vault_find_ref(&v, ref);
+    if (idx < 0) {
+        fprintf(stderr, "找不到指定槽位：%s（可用 nsu config list 查看）\n", ref);
+        return 1;
+    }
+    NsuConfig cfg = v.slots[idx].cfg;
+    if (!nsu_config_save(&cfg)) {
+        fprintf(stderr, "%s\n", nsu_error);
+        nsu_secure_zero(&cfg, sizeof(cfg));
+        return 1;
+    }
+    nsu_secure_zero(&cfg, sizeof(cfg));
+    snprintf(v.active, sizeof(v.active), "%s", v.slots[idx].slot_id);
+    vault_save_index(&v);
+    nsu_reset_session();
+    char label[800];
+    profile_label(&v, &v.slots[idx].cfg, label, sizeof(label));
+    printf("已切换到 %s\n", label);
     return 0;
 }
 
 static int cmd_autostart(const char *sub) {
     if (!strcmp(sub, "status")) {
         int s = nsu_autostart_status();
-        printf("%s\n", s == 1 ? "开机自启：已注册" : (s == 0 ? "开机自启：未注册" : "开机自启：状态未知"));
+        printf("%s\n", s == 1 ? "已注册开机自启" : (s == 0 ? "未注册开机自启" : "自启状态未知"));
         return s < 0 ? 1 : 0;
     }
     if (!strcmp(sub, "install")) {
         NsuConfig c;
-        int ok = nsu_config_load(&c);
+        int ok_cfg = nsu_config_load(&c);
         nsu_secure_zero(&c, sizeof(c));
-        if (!ok) {
-            fprintf(stderr, "请先配置账号，再注册开机自启。\n");
+        if (!ok_cfg) {
+            fprintf(stderr, "请先配置账号再注册开机自启\n");
             return 2;
         }
         if (!nsu_autostart_set(1)) {
             fprintf(stderr, "%s\n", nsu_error);
             return 1;
         }
-        printf("开机自启已注册。\n");
+        printf("开机自启已注册\n");
         return 0;
     }
     if (!strcmp(sub, "uninstall")) {
@@ -358,7 +805,7 @@ static int cmd_autostart(const char *sub) {
             fprintf(stderr, "%s\n", nsu_error);
             return 1;
         }
-        printf("开机自启已卸载。\n");
+        printf("开机自启已卸载\n");
         return 0;
     }
     fprintf(stderr, "用法：nsu autostart status|install|uninstall\n");
@@ -366,56 +813,54 @@ static int cmd_autostart(const char *sub) {
 }
 
 int main(int argc, char **argv) {
-    int rc = 1;
-#ifdef _WIN32
-    WSADATA wsa;
-    SetConsoleOutputCP(CP_UTF8);
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
     if (argc < 2) {
         usage();
-        rc = 0;
-    } else if (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "help")) {
+        return 0;
+    }
+    if (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "help")) {
         usage();
-        rc = 0;
-    } else if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V") || !strcmp(argv[1], "version")) {
+        return 0;
+    }
+    if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V") || !strcmp(argv[1], "version")) {
         printf("nsu %s\n", nsu_version());
-        rc = 0;
-    } else if (!strcmp(argv[1], "login") || !strcmp(argv[1], "online")) {
-        rc = cmd_login(argc, argv, 0);
+        return 0;
+    }
+    int rc = 1;
+    if (!strcmp(argv[1], "login") || !strcmp(argv[1], "online")) {
+        rc = cmd_login(argc, argv);
     } else if (!strcmp(argv[1], "logout") || !strcmp(argv[1], "offline")) {
-        rc = cmd_login(argc, argv, 1);
+        rc = cmd_logout(argc, argv);
     } else if (!strcmp(argv[1], "status")) {
         rc = cmd_status(argc, argv);
     } else if (!strcmp(argv[1], "check")) {
         rc = cmd_check();
+    } else if (!strcmp(argv[1], "plans") || !strcmp(argv[1], "packages")) {
+        rc = cmd_plans(argc, argv);
     } else if (!strcmp(argv[1], "adapters")) {
         rc = cmd_adapters();
     } else if (!strcmp(argv[1], "config")) {
-        if (argc >= 3 && !strcmp(argv[2], "show"))
-            rc = cmd_config_show();
-        else if (argc >= 3 && !strcmp(argv[2], "set"))
+        if (argc >= 3 && !strcmp(argv[2], "list"))
+            rc = cmd_config_list();
+        else if (argc >= 3 && !strcmp(argv[2], "show")) {
+            const char *profile = NULL;
+            for (int i = 3; i + 1 < argc; i++)
+                if (!strcmp(argv[i], "--profile")) profile = argv[i + 1];
+            rc = cmd_config_show(profile);
+        } else if (argc >= 3 && !strcmp(argv[2], "set")) {
             rc = cmd_config_set(argc, argv);
-        else {
-            fprintf(stderr, "用法：nsu config show | nsu config set --account <账号> --password <密码> ...\n");
+        } else if (argc >= 4 && !strcmp(argv[2], "use")) {
+            rc = cmd_config_use(argv[3]);
+        } else {
+            fprintf(stderr, "用法：nsu config list|show|set|use\n");
             rc = 1;
         }
     } else if (!strcmp(argv[1], "autostart")) {
         rc = cmd_autostart(argc >= 3 ? argv[2] : "");
     } else if (!strcmp(argv[1], "self-test")) {
         rc = nsu_core_tests();
-        if (rc == 0) {
-            printf("自检通过。\n");
-        } else {
-            fprintf(stderr, "自检失败。\n");
-        }
     } else {
-        fprintf(stderr, "未知命令：%s\n\n", argv[1]);
         usage();
         rc = 1;
     }
-#ifdef _WIN32
-    WSACleanup();
-#endif
     return rc;
 }

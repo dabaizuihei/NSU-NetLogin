@@ -1,3 +1,4 @@
+#include "i18n.h"
 #pragma once
 #include <wx/wx.h>
 
@@ -35,17 +36,46 @@ public:
     UiLabel(wxWindow *parent, wxWindowID id, const wxString &text = wxEmptyString, int align = wxALIGN_LEFT);
 
     void SetLabel(const wxString &label) override {
+        if (label_ == label) return;
         label_ = label;
         InvalidateBestSize();
         Refresh();
     }
+    void SetTranslatable(const char *zh, const char *en) {
+        tr_zh_ = zh; tr_en_ = en; has_tr_ = true;
+        SetLabel(Tr(zh, en));
+    }
+    void Retranslate() { if (has_tr_) SetLabel(Tr(tr_zh_, tr_en_)); }
     wxString GetLabel() const override { return label_; }
-    bool SetForegroundColour(const wxColour &c) override { fg_ = c; Refresh(); return true; }
-    bool SetBackgroundColour(const wxColour &c) override { bg_ = c; Refresh(); return true; }
-    void SetTextColors(const wxColour &fg, const wxColour &bg) { fg_ = fg; bg_ = bg; Refresh(); }
-    void Wrap(int width) { wrap_width_ = width; InvalidateBestSize(); Refresh(); }
+    bool SetForegroundColour(const wxColour &c) override {
+        if (fg_ == c) return true;
+        fg_ = c;
+        Refresh();
+        return true;
+    }
+    bool SetBackgroundColour(const wxColour &c) override {
+        if (bg_ == c) return true;
+        bg_ = c;
+        Refresh();
+        return true;
+    }
+    void SetTextColors(const wxColour &fg, const wxColour &bg) {
+        if (fg_ == fg && bg_ == bg) return;
+        fg_ = fg;
+        bg_ = bg;
+        Refresh();
+    }
+    void Wrap(int width) {
+        if (wrap_width_ == width) return;
+        wrap_width_ = width;
+        InvalidateBestSize();
+        Refresh();
+    }
 
 private:
+    const char *tr_zh_ = nullptr;
+    const char *tr_en_ = nullptr;
+    bool has_tr_ = false;
     void OnPaint(wxPaintEvent &evt);
     wxSize DoGetBestSize() const override;
 
@@ -98,6 +128,7 @@ public:
 
     int GetSelection() const { return selection_; }
     void SetSelection(int sel);
+    void SetItems(const wxArrayString &items);
     void SetPaletteColors(const UiPalette &pal);
 
 private:
@@ -125,10 +156,23 @@ public:
     void SetStyleKind(Kind kind) { kind_ = kind; Refresh(); }
     void SetPaletteColors(const UiPalette &pal) { pal_ = pal; outer_bg_ = pal.card; Refresh(); }
     void SetLabel(const wxString &label) override { wxWindow::SetLabel(label); InvalidateBestSize(); Refresh(); }
+    void SetTranslatable(const char *zh, const char *en) {
+        tr_zh_ = zh; tr_en_ = en; has_tr_ = true;
+        SetLabel(Tr(zh, en));
+    }
+    void Retranslate() { if (has_tr_) SetLabel(Tr(tr_zh_, tr_en_)); }
+    void SetTextColorOverride(const wxColour &c, bool active = true) {
+        text_color_override_ = c;
+        has_text_override_ = active;
+        Refresh();
+    }
     void SetOuterBg(const wxColour &c) { outer_bg_ = c; Refresh(); }
     wxSize DoGetBestSize() const override;
 
 private:
+    const char *tr_zh_ = nullptr;
+    const char *tr_en_ = nullptr;
+    bool has_tr_ = false;
     void OnPaint(wxPaintEvent &evt);
     void OnLeftDown(wxMouseEvent &evt);
     void OnLeftUp(wxMouseEvent &evt);
@@ -141,6 +185,8 @@ private:
     bool hover_ = false;
     bool pressed_ = false;
     wxColour outer_bg_ = wxColour(255, 255, 255);
+    wxColour text_color_override_;
+    bool has_text_override_ = false;
 };
 
 
@@ -153,7 +199,13 @@ public:
     void ChangeValue(const wxString &v) { edit_->ChangeValue(v); }
     void SetHint(const wxString &hint) { edit_->SetHint(hint); }
     void SetMaxLength(unsigned long len) { edit_->SetMaxLength(len); }
-    bool Enable(bool enable = true) override { bool r = wxPanel::Enable(enable); edit_->Enable(enable); Refresh(); return r; }
+    bool Enable(bool enable = true) override {
+        if (IsEnabled() == enable && edit_->IsEnabled() == enable) return true;
+        bool r = wxPanel::Enable(enable);
+        if (edit_->IsEnabled() != enable) edit_->Enable(enable);
+        Refresh();
+        return r;
+    }
     void SetFocus() override { edit_->SetFocus(); }
     wxTextCtrl *TextCtrl() const { return edit_; }
 
@@ -170,32 +222,3 @@ private:
     bool dark_ = false;
 };
 
-/* Clickable adapter card. Sends wxEVT_RADIOBUTTON to its parent (id = card id). */
-class AdapterCard : public wxPanel {
-public:
-    AdapterCard(wxWindow *parent, wxWindowID id, const wxString &title, const wxString &badge);
-
-    void SetAdapterInfo(const wxString &status, const wxString &line1, const wxString &line2,
-                        bool connected, bool selected);
-    void SetPaletteColors(const UiPalette &pal);
-    void SetCardEnabled(bool enabled);
-    bool IsCardEnabled() const { return enabled_; }
-
-private:
-    void OnPaint(wxPaintEvent &evt);
-    void OnClick(wxMouseEvent &evt);
-    void OnEnter(wxMouseEvent &evt);
-    void OnLeave(wxMouseEvent &evt);
-    wxSize DoGetBestSize() const override;
-
-    UiPalette pal_;
-    wxString title_;
-    wxString badge_;
-    wxString status_;
-    wxString line1_;
-    wxString line2_;
-    bool connected_ = false;
-    bool selected_ = false;
-    bool enabled_ = true;
-    bool hover_ = false;
-};

@@ -1,11 +1,18 @@
+#include "i18n.h"
+#include "widgets.h"
+#include "nsu_xpm.h"
+#include <wx/bmpbndl.h>
+#include <wx/settings.h>
 #include "dialogs.h"
-#include <wx/clipbrd.h>
 #include <wx/filename.h>
 #include <wx/stdpaths.h>
 #include <wx/utils.h>
 #include "nsu.h"
+#include <wx/timer.h>
+#include <mutex>
+#include <string>
+#include <thread>
 
-static void ApplyDialogTheme(wxWindow *win);
 
 static bool LaunchChromiumDirect(const wxString &exe, const wxString &profile_dir) {
     if (exe.empty() || !wxFileName::FileExists(exe)) return false;
@@ -16,6 +23,10 @@ static bool LaunchChromiumDirect(const wxString &exe, const wxString &profile_di
 
 bool OpenPortalDirect(wxWindow *parent) {
     (void)parent;
+    /* Item 16: prefer the user's default browser; only fall back to an isolated direct-profile
+     * Chromium process when the system default browser cannot be launched at all. */
+    if (wxLaunchDefaultBrowser(wxString::FromUTF8(NSU_PORTAL_URL)))
+        return true;
 #ifdef _WIN32
     wxString pf, pf86, local;
     wxGetEnv("ProgramFiles", &pf);
@@ -56,175 +67,303 @@ bool OpenPortalDirect(wxWindow *parent) {
         if (!path.IsEmpty() && LaunchChromiumDirect(path, profile)) return true;
     }
 #endif
-    return wxLaunchDefaultBrowser(wxString::FromUTF8(NSU_PORTAL_URL));
+    return false;
 }
 
-#include <functional>
 
-static void ApplyDialogTheme(wxWindow *win) {
-    const bool dark = wxSystemSettings::GetAppearance().IsDark();
-    if (!dark) return;
-    const wxColour bg(24, 32, 45);
-    const wxColour fg(237, 242, 250);
-    const wxColour muted(154, 168, 188);
-    win->SetBackgroundColour(bg);
-    std::function<void(wxWindow *)> walk = [&](wxWindow *w) {
-        for (wxWindow *child : w->GetChildren()) {
-            if (dynamic_cast<wxStaticText *>(child)) {
-                wxStaticText *st = static_cast<wxStaticText *>(child);
-                wxColour cur = st->GetForegroundColour();
-                st->SetForegroundColour((cur.Red() < 130) ? fg : muted);
-                st->SetBackgroundColour(bg);
-            } else if (dynamic_cast<wxTextCtrl *>(child)) {
-                child->SetBackgroundColour(wxColour(15, 22, 33));
-                child->SetForegroundColour(fg);
-            } else if (!dynamic_cast<wxButton *>(child)) {
-                child->SetBackgroundColour(bg);
-            }
-            walk(child);
-        }
-    };
-    walk(win);
-}
-ChooseDialog::ChooseDialog(wxWindow *parent, const wxString &wired_mac, const wxString &wifi_mac)
-    : wxDialog(parent, wxID_ANY, wxString::FromUTF8("校园网连接方式"), wxDefaultPosition, wxDefaultSize,
-               wxDEFAULT_DIALOG_STYLE | wxSTAY_ON_TOP),
-      timer_(this) {
-    auto *outer = new wxBoxSizer(wxVERTICAL);
 
-    auto *title = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("Wi-Fi 和网线均已连接"));
-    wxFont tf = title->GetFont();
-    tf.SetPointSize(tf.GetPointSize() + 2);
-    tf.SetWeight(wxFONTWEIGHT_BOLD);
-    title->SetFont(tf);
-    outer->Add(title, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(22));
+enum { ID_ABOUT_UPDATE_BTN = 29101, ID_ABOUT_UPDATE_TIMER = 29102 };
 
-    auto *desc = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("选择用于校园网认证的网卡。"));
-    outer->Add(desc, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(8));
+struct AboutUpdateState {
+    std::mutex mu;
+    int stage = 0; /* 0 idle, 1 checking, 2 checked, 3 check_error, 4 downloading, 5 downloaded, 6 download_error */
+    volatile int cancel = 0;
+    NsuUpdateInfo info{};
+    std::string msg;
+};
 
-    auto *wired = new wxButton(this, wxID_NO,
-                               wxString::FromUTF8("使用网线（MAC ") + wired_mac + wxString::FromUTF8("）"));
-    auto *wifi = new wxButton(this, wxID_YES,
-                              wxString::FromUTF8("使用 Wi-Fi（MAC ") + wifi_mac + wxString::FromUTF8("）"));
-    wired->SetMinSize(FromDIP(wxSize(360, 44)));
-    wifi->SetMinSize(FromDIP(wxSize(360, 44)));
-    outer->Add(wired, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(18));
-    outer->Add(wifi, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(10));
-
-    countdown_ = new wxStaticText(
-        this, wxID_ANY, wxString::FromUTF8("10 秒后自动使用网线 MAC"));
-    countdown_->SetForegroundColour(wxSystemSettings::GetColour(wxSYS_COLOUR_GRAYTEXT));
-    outer->Add(countdown_, 0, wxALIGN_CENTER_HORIZONTAL | wxALL, FromDIP(16));
-
-    SetSizerAndFit(outer);
-    CentreOnParent();
-
-    wired->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
-        timer_.Stop();
-        EndModal(wxID_NO);
-    });
-    wifi->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
-        timer_.Stop();
-        EndModal(wxID_YES);
-    });
-    Bind(wxEVT_TIMER, &ChooseDialog::OnTick, this);
-    Bind(wxEVT_CLOSE_WINDOW, &ChooseDialog::OnClose, this);
-    timer_.Start(1000);
-    ApplyDialogTheme(this);
-}
-
-void ChooseDialog::OnTick(wxTimerEvent &evt) {
-    (void)evt;
-    remaining_--;
-    if (remaining_ <= 0) {
-        timer_.Stop();
-        EndModal(wxID_NO);
-        return;
-    }
-    countdown_->SetLabel(wxString::Format(wxString::FromUTF8("%d 秒后自动使用网线 MAC"), remaining_));
-    Layout();
-}
-
-void ChooseDialog::OnClose(wxCloseEvent &evt) {
-    evt.Veto();
-    timer_.Stop();
-    EndModal(wxID_NO);
+static wxFont AboutLabelFont(wxWindow *w, int delta = 0, bool bold = false) {
+    wxFont f = w->GetFont();
+    if (delta != 0) f.SetPointSize(f.GetPointSize() + delta);
+    f.SetWeight(bold ? wxFONTWEIGHT_BOLD : wxFONTWEIGHT_NORMAL);
+    return f;
 }
 
 AboutDialog::AboutDialog(wxWindow *parent)
-    : wxDialog(parent, wxID_ANY, wxString::FromUTF8("关于 NSU 校园网"),
+    : wxDialog(parent, wxID_ANY, Tr("关于", "About"),
                wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE) {
+    const UiPalette pal = MakeUiPalette(wxSystemSettings::GetAppearance().IsDark());
+    SetBackgroundColour(pal.window);
+
     auto *outer = new wxBoxSizer(wxVERTICAL);
 
-    auto *title = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("NSU 校园网自动登录"));
-    wxFont tf = title->GetFont();
-    tf.SetPointSize(tf.GetPointSize() + 4);
-    tf.SetWeight(wxFONTWEIGHT_BOLD);
-    title->SetFont(tf);
-    outer->Add(title, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(22));
+    // 头部：与主页一致的 Logo + 大标题 + 副标题
+    auto *header = new wxBoxSizer(wxHORIZONTAL);
+    wxVector<wxBitmap> logo_bmps;
+    wxBitmap logo_b1(nsu_logo_xpm); logo_b1.SetScaleFactor(1.0); logo_bmps.push_back(logo_b1);
+    wxBitmap logo_b2(nsu_logo_xpm_2x); logo_b2.SetScaleFactor(2.0); logo_bmps.push_back(logo_b2);
+    wxBitmap logo_b3(nsu_logo_xpm_3x); logo_b3.SetScaleFactor(3.0); logo_bmps.push_back(logo_b3);
+    auto *logo = new wxStaticBitmap(this, wxID_ANY, wxBitmapBundle::FromBitmaps(logo_bmps),
+                                    wxDefaultPosition, FromDIP(wxSize(48, 48)));
+    header->Add(logo, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
 
-    auto *ver = new wxStaticText(
-        this, wxID_ANY,
-        wxString::Format(wxString::FromUTF8("v%s  ·  原作者：L1Xu4n  ·  跨平台重构：dabaizuihei"),
-                             NSU_VERSION));
-    ver->SetForegroundColour(wxSystemSettings::GetColour(wxSYS_COLOUR_GRAYTEXT));
-    outer->Add(ver, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+    auto *titles = new wxBoxSizer(wxVERTICAL);
+    auto *title = new UiLabel(this, wxID_ANY, wxString::FromUTF8("NSU-NetLogin"));
+    title->SetFont(AboutLabelFont(this, 7, true));
+    title->SetTextColors(pal.text, pal.window);
+    title->SetBackgroundColour(pal.window);
+    titles->Add(title, 0);
+    auto *subtitle = new UiLabel(this, wxID_ANY, Tr("校园网入网认证客户端", "Campus Network"));
+    subtitle->SetFont(AboutLabelFont(this, -1));
+    subtitle->SetTextColors(pal.muted, pal.window);
+    subtitle->SetBackgroundColour(pal.window);
+    titles->Add(subtitle, 0, wxTOP, FromDIP(1));
+    header->Add(titles, 1, wxALIGN_CENTER_VERTICAL);
+    outer->Add(header, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(14));
 
-    auto *license = new wxStaticText(
-        this, wxID_ANY,
-        wxString::FromUTF8("本程序是 NSU-NetLogin 的跨平台重构版本，保留原版全部校园网功能与作者署名。"
-                           "界面基于 wxWidgets 原生控件构建。"));
-    license->Wrap(FromDIP(440));
-    outer->Add(license, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(14));
+    // 信息卡片：三行干净键值
+    auto *card = new CardPanel(this);
+    card->ApplyPalette(pal);
+    auto *card_box = new wxBoxSizer(wxVERTICAL);
 
-    auto *repoLabel = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("项目仓库："));
-    outer->Add(repoLabel, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(14));
-    auto *repo = new wxTextCtrl(this, wxID_ANY, wxString::FromUTF8(NSU_REPOSITORY_URL), wxDefaultPosition,
-                               wxDefaultSize, wxTE_READONLY);
-    outer->Add(repo, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+    auto add_kv_row = [&](const wxString &key, const wxString &val, bool with_divider) {
+        if (with_divider) {
+            auto *div = new wxPanel(card, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(-1, 1)));
+            div->SetBackgroundColour(pal.border);
+            card_box->Add(div, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(8));
+        }
+        auto *row = new wxBoxSizer(wxHORIZONTAL);
+        auto *k = new UiLabel(card, wxID_ANY, key);
+        k->SetFont(AboutLabelFont(card, 0, true));
+        k->SetTextColors(pal.text, pal.card);
+        k->SetBackgroundColour(pal.card);
+        row->Add(k, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
+        row->AddStretchSpacer(1);
+        auto *v = new UiLabel(card, wxID_ANY, val);
+        v->SetFont(AboutLabelFont(card, -1));
+        v->SetTextColors(pal.muted, pal.card);
+        v->SetBackgroundColour(pal.card);
+        row->Add(v, 0, wxALIGN_CENTER_VERTICAL);
+        card_box->Add(row, 0, wxEXPAND);
+    };
 
-    auto *origLabel = new wxStaticText(this, wxID_ANY, wxString::FromUTF8("原版项目："));
-    outer->Add(origLabel, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
-    auto *orig = new wxTextCtrl(this, wxID_ANY, wxString::FromUTF8(NSU_ORIGINAL_URL), wxDefaultPosition,
-                               wxDefaultSize, wxTE_READONLY);
-    outer->Add(orig, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+    add_kv_row(Tr("版本", "Version"), wxString::Format("v%s", NSU_VERSION), false);
+    add_kv_row(Tr("跨平台重构", "Cross-platform"), wxString::FromUTF8("dabaizuihei"), true);
+    add_kv_row(Tr("项目仓库", "Repository"), wxString::FromUTF8(NSU_REPOSITORY_URL), true);
 
-    auto *buttons = new wxBoxSizer(wxHORIZONTAL);
-    auto *copy = new wxButton(this, wxID_ANY, wxString::FromUTF8("复制仓库地址"));
-    auto *open = new wxButton(this, wxID_ANY, wxString::FromUTF8("打开 GitHub 仓库"));
-    auto *close = new wxButton(this, wxID_CANCEL, wxString::FromUTF8("关闭"));
-    buttons->Add(copy, 0, wxRIGHT, FromDIP(8));
-    buttons->Add(open, 0, wxRIGHT, FromDIP(8));
-    buttons->AddStretchSpacer(1);
-    buttons->Add(close, 0);
-    outer->Add(buttons, 0, wxEXPAND | wxALL, FromDIP(18));
+    /* Auto-update entry lives here on the About card; status is inline, never popup/toast. */
+    card_bg_ = pal.card;
+    update_state_ = std::make_shared<AboutUpdateState>();
+    {
+        auto *div = new wxPanel(card, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(-1, 1)));
+        div->SetBackgroundColour(pal.border);
+        card_box->Add(div, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(8));
+        auto *row = new wxBoxSizer(wxHORIZONTAL);
+        auto *k = new UiLabel(card, wxID_ANY, Tr("更新", "Updates"));
+        k->SetFont(AboutLabelFont(card, 0, true));
+        k->SetTextColors(pal.text, pal.card);
+        k->SetBackgroundColour(pal.card);
+        row->Add(k, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
+        row->AddStretchSpacer(1);
+        update_btn_ = new wxButton(card, ID_ABOUT_UPDATE_BTN, Tr("检查更新", "Check Update"));
+        update_btn_->SetFont(AboutLabelFont(card, -1));
+        row->Add(update_btn_, 0, wxALIGN_CENTER_VERTICAL);
+        card_box->Add(row, 0, wxEXPAND);
+    }
+    update_status_ = new UiLabel(card, wxID_ANY, wxString());
+    update_status_->SetFont(AboutLabelFont(card, -1));
+    update_status_->SetTextColors(pal.muted, pal.card);
+    update_status_->SetBackgroundColour(pal.card);
+    card_box->Add(update_status_, 0, wxEXPAND | wxTOP, FromDIP(6));
 
-    SetSizerAndFit(outer);
-    SetMinSize(FromDIP(wxSize(520, -1)));
-    Fit();
+    auto *card_pad = new wxBoxSizer(wxVERTICAL);
+    card_pad->Add(card_box, 1, wxEXPAND | wxALL, FromDIP(12));
+    card->SetSizer(card_pad);
+    outer->Add(card, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
+
+    SetSizer(outer);
+    wxSize best = GetBestSize();
+    if (best.x < FromDIP(500)) best.x = FromDIP(500);
+    best.y += FromDIP(24); /* reserve one inline status line so feedback never shifts the layout */
+    SetMinSize(best);
+    SetClientSize(best);
+    Layout();
     CentreOnParent();
 
-    copy->Bind(wxEVT_BUTTON, &AboutDialog::OnCopy, this);
-    open->Bind(wxEVT_BUTTON, &AboutDialog::OnOpen, this);
-    close->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { EndModal(wxID_CANCEL); });
-    ApplyDialogTheme(this);
+    Bind(wxEVT_BUTTON, &AboutDialog::OnUpdateButton, this, ID_ABOUT_UPDATE_BTN);
+    Bind(wxEVT_TIMER, &AboutDialog::OnUpdateTimer, this, ID_ABOUT_UPDATE_TIMER);
+    update_timer_ = new wxTimer(this, ID_ABOUT_UPDATE_TIMER);
+    update_timer_->Start(250);
+    StartUpdateCheck();
 }
 
-void AboutDialog::OnCopy(wxCommandEvent &evt) {
+AboutDialog::~AboutDialog() {
+    if (update_timer_) {
+        update_timer_->Stop();
+        delete update_timer_;
+        update_timer_ = nullptr;
+    }
+    if (update_state_) update_state_->cancel = 1;
+}
+
+void AboutDialog::SetUpdateStatus(const wxString &text, const wxColour &fg) {
+    if (!update_status_) return;
+    update_status_->SetToolTip(text);
+    if (update_status_->GetLabel() != text) update_status_->SetLabel(text);
+    update_status_->SetTextColors(fg, card_bg_);
+}
+
+void AboutDialog::StartUpdateCheck() {
+    if (!update_state_) return;
+    {
+        std::lock_guard<std::mutex> lock(update_state_->mu);
+        if (update_state_->stage == 1 || update_state_->stage == 4) return;
+        update_state_->stage = 1;
+        update_state_->msg.clear();
+    }
+    last_shown_stage_ = -1;
+    if (update_btn_) {
+        update_btn_->SetLabel(Tr("检查更新", "Check Update"));
+        update_btn_->Enable(false);
+    }
+    const UiPalette pal = MakeUiPalette(wxSystemSettings::GetAppearance().IsDark());
+    SetUpdateStatus(Tr("正在从 GitHub 检查最新版本……", "Checking GitHub for the latest version..."), pal.muted);
+
+    auto st = update_state_;
+    std::thread([st]() {
+        NsuUpdateInfo info;
+        memset(&info, 0, sizeof(info));
+        int ok = nsu_update_check(&info);
+        std::string err = ok ? std::string() : std::string(nsu_error);
+        std::lock_guard<std::mutex> lock(st->mu);
+        st->info = info;
+        st->msg = err;
+        st->stage = ok ? 2 : 3;
+    }).detach();
+}
+
+void AboutDialog::StartUpdateDownload() {
+    if (!update_state_) return;
+    NsuUpdateInfo info{};
+    {
+        std::lock_guard<std::mutex> lock(update_state_->mu);
+        if (update_state_->stage == 4) return;
+        if (!update_state_->info.available) {
+            StartUpdateCheck();
+            return;
+        }
+        info = update_state_->info;
+        update_state_->stage = 4;
+        update_state_->msg.clear();
+    }
+    last_shown_stage_ = -1;
+    if (update_btn_) {
+        update_btn_->SetLabel(Tr("下载更新", "Update Now"));
+        update_btn_->Enable(false);
+    }
+    const UiPalette pal = MakeUiPalette(wxSystemSettings::GetAppearance().IsDark());
+    SetUpdateStatus(Tr("正在下载更新包并校验 SHA256……", "Downloading update package and verifying SHA256..."), pal.muted);
+
+    auto st = update_state_;
+    std::thread([st, info]() mutable {
+        char path[1200];
+        memset(path, 0, sizeof(path));
+        int ok = nsu_update_download(&info, path, sizeof(path), &st->cancel);
+        std::string out = ok ? std::string(path) : std::string(nsu_error);
+        std::lock_guard<std::mutex> lock(st->mu);
+        st->msg = out;
+        st->stage = ok ? 5 : 6;
+    }).detach();
+}
+
+void AboutDialog::OnUpdateButton(wxCommandEvent &evt) {
     (void)evt;
-    if (wxTheClipboard->Open()) {
-        wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(NSU_REPOSITORY_URL)));
-        wxTheClipboard->Close();
-        wxMessageBox(wxString::FromUTF8("仓库地址已复制到剪贴板。"), wxString::FromUTF8("关于"),
-                     wxOK | wxICON_INFORMATION, this);
+    bool want_download = false;
+    {
+        std::lock_guard<std::mutex> lock(update_state_->mu);
+        want_download = (update_state_->stage == 2 && update_state_->info.available);
+    }
+    if (want_download) StartUpdateDownload();
+    else StartUpdateCheck();
+}
+
+void AboutDialog::OnUpdateTimer(wxTimerEvent &evt) {
+    (void)evt;
+    if (!update_state_ || !update_status_) return;
+    int stage = 0;
+    NsuUpdateInfo info{};
+    std::string msg;
+    {
+        std::lock_guard<std::mutex> lock(update_state_->mu);
+        stage = update_state_->stage;
+        info = update_state_->info;
+        msg = update_state_->msg;
+        if (stage == 5) update_state_->stage = 0; /* consume once */
+    }
+    if (stage != 5 && stage == last_shown_stage_) return;
+    last_shown_stage_ = stage;
+
+    const UiPalette pal = MakeUiPalette(wxSystemSettings::GetAppearance().IsDark());
+    if (stage == 1 || stage == 4) return; /* already shown in Start* */
+    if (stage == 2) {
+        if (info.available) {
+            wxString label = Tr("发现新版本 ", "New version available: ") + wxString::FromUTF8(info.tag);
+            SetUpdateStatus(label, pal.accent);
+            if (update_btn_) {
+                update_btn_->SetLabel(Tr("下载更新", "Update Now"));
+                update_btn_->Enable(true);
+            }
+        } else {
+            SetUpdateStatus(Tr("当前已是最新版本", "You are already using the latest version"), pal.success);
+            if (update_btn_) {
+                update_btn_->SetLabel(Tr("检查更新", "Check Update"));
+                update_btn_->Enable(true);
+            }
+        }
+    } else if (stage == 3) {
+        SetUpdateStatus(Tr("检查更新失败，请检查网络连接后重试", "Update check failed. Check your network and retry"), pal.danger);
+        if (update_btn_) {
+            update_btn_->SetLabel(Tr("检查更新", "Check Update"));
+            update_btn_->Enable(true);
+        }
+    } else if (stage == 6) {
+        SetUpdateStatus(Tr("下载或校验失败，点击重新尝试", "Download or checksum failed. Click to retry"), pal.danger);
+        if (update_btn_) {
+            update_btn_->SetLabel(Tr("下载更新", "Update Now"));
+            update_btn_->Enable(true);
+        }
+    } else if (stage == 5) {
+        int ar = nsu_update_apply(msg.c_str());
+        if (ar == 1) {
+            SetUpdateStatus(Tr("安装程序已启动，正在退出软件……", "Installer started, quitting app..."), pal.success);
+            if (update_btn_) update_btn_->Enable(false);
+            wxWindow *parent = GetParent();
+            EndModal(wxID_OK);
+            if (parent) {
+                wxCommandEvent quit_evt(wxEVT_MENU, wxID_EXIT);
+                wxPostEvent(parent, quit_evt);
+            }
+            return;
+        }
+        if (update_btn_) {
+            update_btn_->SetLabel(Tr("检查更新", "Check Update"));
+            update_btn_->Enable(true);
+        }
+        if (ar == 2) {
+#ifdef __APPLE__
+            SetUpdateStatus(Tr("已打开 DMG，退出软件后拖入应用程序覆盖", "DMG opened. Quit app and drag to Applications"), pal.success);
+#else
+            SetUpdateStatus(Tr("已打开更新包，请按提示安装", "Package opened. Follow installer prompts"), pal.success);
+#endif
+        } else if (ar == 3) {
+            SetUpdateStatus(Tr("已替换当前 AppImage，重启软件后生效", "AppImage updated. Restart app to take effect"), pal.success);
+        } else if (ar == 4) {
+            SetUpdateStatus(Tr("更新包已下载校验：", "Update package saved: ") + wxString::FromUTF8(msg.c_str()), pal.success);
+        } else {
+            wxString detail = wxString::FromUTF8(nsu_error);
+            SetUpdateStatus(Tr("无法启动安装，请手动安装更新包", "Could not start installer. Install package manually"), pal.danger);
+            if (!detail.IsEmpty()) update_status_->SetToolTip(detail);
+        }
     }
 }
 
-void AboutDialog::OnOpen(wxCommandEvent &evt) {
-    (void)evt;
-    if (!wxLaunchDefaultBrowser(wxString::FromUTF8(NSU_REPOSITORY_URL))) {
-        wxMessageBox(wxString::FromUTF8("无法打开默认浏览器，请手动访问：") +
-                         wxString::FromUTF8(NSU_REPOSITORY_URL),
-                     wxString::FromUTF8("打开失败"), wxOK | wxICON_WARNING, this);
-    }
-}

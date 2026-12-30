@@ -171,8 +171,7 @@ int nsu_portal_post(NsuTransport *t, const char *body, char *reply, size_t cap) 
     size_t body_len = strlen(body), req_len = 0;
     int ok = 0, connected = 0;
     uint64_t deadline = nsu_tick_ms() + 12000;
-    if (!t->adapter.index)
-        return 0;
+    /* Adapter index/IP are optional socket routing hints (bypass Clash TUN when present); never required. */
     request = (char *)calloc(200000, 1);
     raw = (char *)calloc(98304, 1);
     if (!request || !raw)
@@ -211,39 +210,38 @@ int nsu_portal_post(NsuTransport *t, const char *body, char *reply, size_t cap) 
 #ifndef IP_UNICAST_IF
 #define IP_UNICAST_IF 31
 #endif
+    nsu_ensure_winsock();
     sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET)
         goto done;
-    {
+    if (t->adapter.index) {
         uint32_t index = htonl((uint32_t)t->adapter.index);
-        if (setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, (const char *)&index, sizeof(index)) != 0)
-            goto done;
+        (void)setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, (const char *)&index, sizeof(index));
     }
 #else
+    nsu_ensure_winsock();
     sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0)
         goto done;
-    {
+    if (t->adapter.index) {
         unsigned int index = (unsigned int)t->adapter.index;
 #if defined(__APPLE__)
         int ifindex = (int)index;
-        if (setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex)) != 0)
-            goto done;
+        (void)setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
 #else
         uint32_t net_index = htonl((uint32_t)index);
 #ifdef IP_UNICAST_IF
-        if (setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, &net_index, sizeof(net_index)) != 0)
-            goto done;
+        (void)setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, &net_index, sizeof(net_index));
 #endif
         if (t->adapter.name[0]) {
-            /* Best effort: binding the source address below is authoritative. */
             (void)setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, t->adapter.name,
                              (socklen_t)strlen(t->adapter.name));
         }
 #endif
     }
 #endif
-    if (bind(sock, (struct sockaddr *)&local, sizeof(local)) != 0)
+    if (local.sin_addr.s_addr != INADDR_ANY &&
+        bind(sock, (struct sockaddr *)&local, sizeof(local)) != 0)
         goto done;
     if (!set_nonblocking(sock))
         goto done;
@@ -329,6 +327,169 @@ done:
         free(raw);
     }
     return ok;
+}
+
+/* Direct HTTP GET of http://2.2.2.2/ to verify the campus WebCC portal page; never uses any proxy. */
+static int raw_contains_ci(const char *hay, const char *needle) {
+    size_t nl = strlen(needle);
+    const char *p;
+    for (p = hay; *p; p++) {
+        if (nsu_strncasecmp(p, needle, nl) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+int nsu_campus_probe(const NsuAdapter *adapter) {
+#ifdef _WIN32
+    SOCKET sock = INVALID_SOCKET;
+    int n;
+#else
+    int sock = -1, n;
+#endif
+    struct sockaddr_in local, remote;
+    char request[256];
+    int req_len;
+    char *raw = NULL;
+    size_t received = 0, sent = 0, req_size;
+    uint64_t deadline = nsu_tick_ms() + 4000;
+    int found = 0;
+
+    raw = (char *)calloc(65537, 1);
+    if (!raw)
+        return 0;
+
+    req_len = snprintf(request, sizeof(request),
+                       "GET / HTTP/1.0\r\nHost: 2.2.2.2\r\nUser-Agent: NSU-NetLogin/%s\r\nConnection: close\r\n\r\n",
+                       NSU_VERSION);
+    if (req_len <= 0 || (size_t)req_len >= sizeof(request))
+        goto done;
+    req_size = (size_t)req_len;
+
+    memset(&local, 0, sizeof(local));
+    memset(&remote, 0, sizeof(remote));
+    local.sin_family = AF_INET;
+    if (adapter && adapter->ip[0])
+        local.sin_addr.s_addr = inet_addr(adapter->ip);
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(80);
+    remote.sin_addr.s_addr = inet_addr("2.2.2.2");
+
+#ifdef _WIN32
+#ifndef IP_UNICAST_IF
+#define IP_UNICAST_IF 31
+#endif
+    nsu_ensure_winsock();
+    sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET)
+        goto done;
+    if (adapter && adapter->index) {
+        uint32_t index = htonl((uint32_t)adapter->index);
+        (void)setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, (const char *)&index, sizeof(index));
+    }
+#else
+    nsu_ensure_winsock();
+    sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0)
+        goto done;
+    if (adapter && adapter->index) {
+#if defined(__APPLE__)
+        int ifindex = (int)adapter->index;
+        (void)setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
+#else
+        uint32_t net_index = htonl((uint32_t)adapter->index);
+#ifdef IP_UNICAST_IF
+        (void)setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, &net_index, sizeof(net_index));
+#endif
+        if (adapter->name[0])
+            (void)setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, adapter->name,
+                             (socklen_t)strlen(adapter->name));
+#endif
+    }
+#endif
+    if (local.sin_addr.s_addr)
+        (void)bind(sock, (struct sockaddr *)&local, sizeof(local));
+    if (!set_nonblocking(sock))
+        goto done;
+    n = connect(sock, (struct sockaddr *)&remote, sizeof(remote));
+#ifdef _WIN32
+    if (n != 0 && WSAGetLastError() != WSAEWOULDBLOCK)
+        goto done;
+#else
+    if (n != 0 && errno != EINPROGRESS && errno != EWOULDBLOCK)
+        goto done;
+#endif
+    if (!socket_ready(sock, 1, deadline))
+        goto done;
+    {
+#ifdef _WIN32
+        int error = 0, error_size = sizeof(error);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&error, &error_size) != 0 || error)
+            goto done;
+#else
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err)
+            goto done;
+#endif
+    }
+    while (sent < req_size) {
+        if (!socket_ready(sock, 1, deadline))
+            goto done;
+#ifdef _WIN32
+        n = send(sock, request + sent, (int)(req_size - sent), 0);
+        if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK)
+            continue;
+#else
+        n = (int)send(sock, request + sent, req_size - sent, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            continue;
+#endif
+        if (n <= 0)
+            goto done;
+        sent += (size_t)n;
+    }
+    while (received < 65536) {
+        char *he, *body;
+        if (!socket_ready(sock, 0, deadline)) {
+            /* Evaluate whatever arrived before timeout. */
+            break;
+        }
+#ifdef _WIN32
+        n = recv(sock, raw + received, (int)(65536 - received), 0);
+        if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK)
+            continue;
+#else
+        n = (int)recv(sock, raw + received, 65536 - received, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            continue;
+#endif
+        if (n < 0)
+            goto done;
+        received += (size_t)n;
+        raw[received] = '\0';
+        he = strstr(raw, "\r\n\r\n");
+        if (he) {
+            body = he + 4;
+            if ((strncmp(raw, "HTTP/1.1 200 ", 13) == 0 || strncmp(raw, "HTTP/1.0 200 ", 13) == 0) &&
+                raw_contains_ci(body, "WebCC")) {
+                found = 1;
+                goto done;
+            }
+        }
+        if (n == 0)
+            break;
+    }
+done:
+#ifdef _WIN32
+    if (sock != INVALID_SOCKET)
+        closesocket(sock);
+#else
+    if (sock >= 0)
+        close(sock);
+#endif
+    free(raw);
+    return found;
 }
 
 int nsu_transport_tests(void) {

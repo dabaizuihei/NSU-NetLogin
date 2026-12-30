@@ -2,10 +2,12 @@
 *.clixml
 *.native
 *.log
+accounts_index.ini
+ui_prefs.ini
 *.log.previous
 *.tmp
 *.previous
-CampusLogin.settings.json
+NSU-NetLogin.settings.json
 
 # Generated artifacts and local task notes.
 /dist/
