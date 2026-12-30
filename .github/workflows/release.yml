@@ -29,7 +29,7 @@ jobs:
             cli: ./build/nsu.exe
             cmake_args: ""
             package: dist/NSU-NetLogin-v2.0.0-windows-arm64-setup.exe
-          - os: macos-13
+          - os: macos-15-intel
             artifact: macos
             cli: ./build/nsu
             cmake_args: -DNSU_UNIVERSAL=ON
