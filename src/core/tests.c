@@ -202,6 +202,50 @@ static int json_extra_tests(void) {
     return ok;
 }
 
+static int update_tests(void) {
+    int ok = 1;
+    if (nsu_version_compare("2.1.0", "2.0.0") != 1) ok = 0;
+    if (nsu_version_compare("v2.1.0", "2.1.0") != 0) ok = 0;
+    if (nsu_version_compare("2.0.10", "2.0.9") != 1) ok = 0;
+    if (nsu_version_compare("2.9.9", "2.10.0") != -1) ok = 0;
+
+    const char *json_new =
+        "{\"tag_name\":\"v9.9.9\",\"assets\":["
+        "{\"name\":\"NSU-NetLogin-v9.9.9-windows-x64-setup.exe\",\"browser_download_url\":\"https://github.com/dabaizuihei/NSU-NetLogin/releases/download/v9.9.9/NSU-NetLogin-v9.9.9-windows-x64-setup.exe\"},"
+        "{\"name\":\"NSU-NetLogin-v9.9.9-macos-universal.dmg\",\"browser_download_url\":\"https://github.com/dabaizuihei/NSU-NetLogin/releases/download/v9.9.9/NSU-NetLogin-v9.9.9-macos-universal.dmg\"},"
+        "{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://github.com/dabaizuihei/NSU-NetLogin/releases/download/v9.9.9/SHA256SUMS.txt\"}]}";
+    NsuUpdateInfo info;
+    if (!nsu_update_parse_release(json_new, "macos-universal.dmg", &info)) ok = 0;
+    if (!info.available || strcmp(info.version, "9.9.9") != 0) ok = 0;
+    if (strcmp(info.asset_name, "NSU-NetLogin-v9.9.9-macos-universal.dmg") != 0) ok = 0;
+    if (strcmp(info.sums_url, "https://github.com/dabaizuihei/NSU-NetLogin/releases/download/v9.9.9/SHA256SUMS.txt") != 0) ok = 0;
+
+    /* Platform mismatch asset must not match. */
+    if (nsu_update_parse_release(json_new, "linux-x86_64.AppImage", &info)) ok = 0;
+
+    /* Non-newer tag compares available=0 and still succeeds without package match. */
+    const char *json_same = "{\"tag_name\":\"0.0.1\",\"assets\":[]}";
+    if (!nsu_update_parse_release(json_same, "windows-x64-setup.exe", &info)) ok = 0;
+    if (info.available) ok = 0;
+
+    /* Off-repo URL must never be accepted as an update package source. */
+    const char *json_evil = "{\"tag_name\":\"v9.9.9\",\"assets\":[{\"name\":\"NSU-NetLogin-v9.9.9-windows-x64-setup.exe\",\"browser_download_url\":\"https://evil.example.com/pkg.exe\"}]}";
+    if (nsu_update_parse_release(json_evil, "windows-x64-setup.exe", &info)) ok = 0;
+
+    /* SHA-256 known vector for "abc" and padding boundary lengths. */
+    char tmp[1200], hex[65];
+    nsu_mkdir_p(nsu_data_dir());
+    snprintf(tmp, sizeof(tmp), "%s/sha256-selftest.bin", nsu_data_dir());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return 0;
+    fwrite("abc", 1, 3, f);
+    fclose(f);
+    if (!nsu_file_sha256_hex(tmp, hex) ||
+        strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 0) ok = 0;
+    remove(tmp);
+    return ok;
+}
+
 int nsu_core_tests(void) {
     int fail = 0;
     nsu_reset_session();
@@ -220,6 +264,26 @@ int nsu_core_tests(void) {
     }
     if (!nsu_instance_tests()) {
         fprintf(stderr, "instance ipc tests failed\n");
+        fail++;
+    }
+    {
+        NsuLinks links;
+        NsuAdapter ad;
+        int rok = 1;
+        memset(&links, 0, sizeof(links));
+        links.wired.index = 10; nsu_strlcpy(links.wired.ip, "10.0.0.2", sizeof(links.wired.ip));
+        links.wifi.index = 20; nsu_strlcpy(links.wifi.ip, "192.168.1.8", sizeof(links.wifi.ip));
+        links.wired_connected = 1; links.wifi_connected = 1;
+        rok &= nsu_pick_route_from_ip(&links, "192.168.1.8", &ad) == 1 && ad.index == 20;
+        rok &= nsu_pick_route_from_ip(&links, "10.0.0.2", &ad) == 1 && ad.index == 10;
+        rok &= nsu_pick_route_from_ip(&links, "198.18.0.1", &ad) == 1 && ad.ip[0] != 0;
+        memset(&links, 0, sizeof(links));
+        rok &= nsu_pick_route_from_ip(&links, "10.0.0.2", &ad) == 0;
+        rok &= nsu_pick_route_adapter(&links, &ad) == 0;
+        if (!rok) { fprintf(stderr, "route adapter tests failed\n"); return 1; }
+    }
+    if (!update_tests()) {
+        fprintf(stderr, "update tests failed\n");
         fail++;
     }
     return fail ? 1 : 0;

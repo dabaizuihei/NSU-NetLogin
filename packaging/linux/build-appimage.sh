@@ -4,7 +4,7 @@
 set -euo pipefail
 
 BUILD_DIR="${1:?build directory}"
-VERSION="${2:-2.0.0}"
+VERSION="${2:-2.1.0}"
 OUT_FILE="${3:-NSU-NetLogin-v${VERSION}-linux-x86_64.AppImage}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 

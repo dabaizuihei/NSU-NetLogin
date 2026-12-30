@@ -210,6 +210,7 @@ int nsu_portal_post(NsuTransport *t, const char *body, char *reply, size_t cap) 
 #ifndef IP_UNICAST_IF
 #define IP_UNICAST_IF 31
 #endif
+    nsu_ensure_winsock();
     sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET)
         goto done;
@@ -218,6 +219,7 @@ int nsu_portal_post(NsuTransport *t, const char *body, char *reply, size_t cap) 
         (void)setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, (const char *)&index, sizeof(index));
     }
 #else
+    nsu_ensure_winsock();
     sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0)
         goto done;
@@ -377,6 +379,7 @@ int nsu_campus_probe(const NsuAdapter *adapter) {
 #ifndef IP_UNICAST_IF
 #define IP_UNICAST_IF 31
 #endif
+    nsu_ensure_winsock();
     sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET)
         goto done;
@@ -385,6 +388,7 @@ int nsu_campus_probe(const NsuAdapter *adapter) {
         (void)setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, (const char *)&index, sizeof(index));
     }
 #else
+    nsu_ensure_winsock();
     sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0)
         goto done;

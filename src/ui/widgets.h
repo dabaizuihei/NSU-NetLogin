@@ -222,32 +222,3 @@ private:
     bool dark_ = false;
 };
 
-/* Clickable adapter card. Sends wxEVT_RADIOBUTTON to its parent (id = card id). */
-class AdapterCard : public wxPanel {
-public:
-    AdapterCard(wxWindow *parent, wxWindowID id, const wxString &title, const wxString &badge);
-
-    void SetAdapterInfo(const wxString &status, const wxString &line1, const wxString &line2,
-                        bool connected, bool selected);
-    void SetPaletteColors(const UiPalette &pal);
-    void SetCardEnabled(bool enabled);
-    bool IsCardEnabled() const { return enabled_; }
-
-private:
-    void OnPaint(wxPaintEvent &evt);
-    void OnClick(wxMouseEvent &evt);
-    void OnEnter(wxMouseEvent &evt);
-    void OnLeave(wxMouseEvent &evt);
-    wxSize DoGetBestSize() const override;
-
-    UiPalette pal_;
-    wxString title_;
-    wxString badge_;
-    wxString status_;
-    wxString line1_;
-    wxString line2_;
-    bool connected_ = false;
-    bool selected_ = false;
-    bool enabled_ = true;
-    bool hover_ = false;
-};

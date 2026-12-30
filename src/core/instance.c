@@ -39,8 +39,13 @@ static unsigned hash_key(const char *s) {
 }
 
 static int candidate_port(const char *key, int idx) {
-    int base = 47100 + (int)(hash_key(key ? key : "") % 500u);
-    return base + (idx % NSU_IPC_CANDIDATES);
+    /* Spread the candidate ports across a wide span instead of consecutive ports, so a single
+     * OS reserved port block (e.g. Windows Hyper-V/WinNAT excluded ranges) cannot knock out
+     * all candidates at once. Deterministic per (key, idx) for primary/secondary agreement. */
+    unsigned h = hash_key(key ? key : "");
+    unsigned idx_mix = (unsigned)(idx % NSU_IPC_CANDIDATES) * 2654435761u;
+    unsigned off = ((h ^ (idx_mix >> 16)) ^ (idx_mix >> 3)) % 28000u;
+    return 31000 + (int)off;
 }
 
 static int set_nonblock(nsu_sock_t s, int on) {
@@ -104,6 +109,7 @@ static int wait_fd(nsu_sock_t s, int writing, uint64_t timeout_ms) {
 }
 
 static nsu_sock_t connect_local(int port, uint64_t timeout_ms) {
+    nsu_ensure_winsock();
     nsu_sock_t s = (nsu_sock_t)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == NSU_INVALID_SOCKET) return NSU_INVALID_SOCKET;
     set_nonblock(s, 1);
@@ -214,10 +220,15 @@ int nsu_instance_claim(const char *key) {
     for (int i = 0; i < NSU_IPC_CANDIDATES; i++) {
         if (nonclosed[i]) continue;
         int port = candidate_port(key, i);
+        nsu_ensure_winsock();
         nsu_sock_t s = (nsu_sock_t)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == NSU_INVALID_SOCKET) continue;
         int one = 1;
+#ifdef _WIN32
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof(one));
+#else
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+#endif
         set_nosigpipe(s);
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
@@ -296,8 +307,21 @@ void nsu_instance_release(void) {
 }
 
 /* Offline unit tests for item 6 (no UI, loopback only, all waits bounded by timeouts). */
+#define IPC_TEST_CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "instance ipc test failed at line %d (port=%d)\n", __LINE__, g_port); \
+        ok = 0; \
+    } \
+} while (0)
+
 int nsu_instance_tests(void) {
-    const char *key = "nsu-self-test-ipc-key";
+    char keybuf[64];
+#ifdef _WIN32
+    snprintf(keybuf, sizeof(keybuf), "nsu-self-test-ipc-key-%lu", (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(keybuf, sizeof(keybuf), "nsu-self-test-ipc-key-%ld", (long)getpid());
+#endif
+    const char *key = keybuf;
     int ok = 1;
     nsu_sock_t decoy = NSU_INVALID_SOCKET;
     nsu_sock_t client = NSU_INVALID_SOCKET;
@@ -306,10 +330,15 @@ int nsu_instance_tests(void) {
     nsu_instance_release();
 
     /* Squat the first candidate port with a non-NSU listener so claim must skip it cleanly. */
+    nsu_ensure_winsock();
     decoy = (nsu_sock_t)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (decoy != NSU_INVALID_SOCKET) {
         int one = 1;
+#ifdef _WIN32
+        setsockopt(decoy, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof(one));
+#else
         setsockopt(decoy, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+#endif
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
@@ -321,52 +350,56 @@ int nsu_instance_tests(void) {
         }
     }
 
-    if (!nsu_instance_claim(key)) ok = 0;
-    if (g_listen == NSU_INVALID_SOCKET || g_port == p0) ok = 0;
-    if (nsu_instance_claim(key) != 0) ok = 0; /* already claimed in this process */
+    IPC_TEST_CHECK(nsu_instance_claim(key) != 0);
+    IPC_TEST_CHECK(g_listen != NSU_INVALID_SOCKET);
+    IPC_TEST_CHECK(decoy == NSU_INVALID_SOCKET || g_port != p0);
+    IPC_TEST_CHECK(nsu_instance_claim(key) == 0); /* already claimed in this process */
     /* Port 0 decoy is open but never answers NSU PING: probe_port must classify it as non-NSU (2). */
-    if (probe_port(p0, 200) != 2) ok = 0;
+    IPC_TEST_CHECK(decoy == NSU_INVALID_SOCKET || probe_port(p0, 200) == 2);
 
     /* PING on the actual NSU listener receives OK without surfacing a UI command. */
     client = connect_local(g_port, 200);
-    if (client == NSU_INVALID_SOCKET) ok = 0;
+    IPC_TEST_CHECK(client != NSU_INVALID_SOCKET);
     if (client != NSU_INVALID_SOCKET) {
-        if (!send_all_nb(client, NSU_IPC_MAGIC "PING\n", NSU_IPC_MAGIC_LEN + 5, 100)) ok = 0;
+        IPC_TEST_CHECK(send_all_nb(client, NSU_IPC_MAGIC "PING\n", NSU_IPC_MAGIC_LEN + 5, 100) != 0);
         char m[64];
         nsu_instance_poll(m, sizeof(m));
         char ack[64];
         long an = recv_line_nb(client, ack, sizeof(ack), nsu_tick_ms() + 500);
-        if (an != NSU_IPC_MAGIC_LEN + 2 || strcmp(ack, NSU_IPC_MAGIC "OK") != 0) ok = 0;
+        IPC_TEST_CHECK(an == NSU_IPC_MAGIC_LEN + 2 && strcmp(ack, NSU_IPC_MAGIC "OK") == 0);
         close_sock(client);
         client = NSU_INVALID_SOCKET;
     }
 
     /* Garbage message from a non-NSU client is ignored (never surfaces as a UI command). */
     client = connect_local(g_port, 200);
+    IPC_TEST_CHECK(client != NSU_INVALID_SOCKET);
     if (client != NSU_INVALID_SOCKET) {
-        send_all_nb(client, "not-a-valid-message\n", 21, 100);
+        const char *garbage = "not-a-valid-message\n";
+        send_all_nb(client, garbage, strlen(garbage), 100);
         char m[64];
-        if (nsu_instance_poll(m, sizeof(m)) != 0) ok = 0;
+        IPC_TEST_CHECK(nsu_instance_poll(m, sizeof(m)) == 0);
         close_sock(client);
+        client = NSU_INVALID_SOCKET;
     }
 
     nsu_instance_release();
     if (decoy != NSU_INVALID_SOCKET) close_sock(decoy);
 
-    /* Normal claim on port 0, notify via real helper, poll returns exact command. */
-    if (!nsu_instance_claim(key) || g_port != p0) ok = 0;
-    if (!nsu_instance_notify(key, "show")) ok = 0;
+    /* Re-claim on any candidate port (decoy port may sit in TIME_WAIT); notify broadcasts. */
+    IPC_TEST_CHECK(nsu_instance_claim(key) != 0 && g_port != 0);
+    IPC_TEST_CHECK(nsu_instance_notify(key, "show") != 0);
     int got_show = 0;
     for (int t = 0; t < 50 && !got_show; t++) {
         char m[64] = {0};
         if (nsu_instance_poll(m, sizeof(m))) {
             if (strcmp(m, "show") == 0) got_show = 1;
-            else ok = 0;
+            else IPC_TEST_CHECK(0);
         } else {
             nsu_sleep_ms(5);
         }
     }
-    if (!got_show) ok = 0;
+    IPC_TEST_CHECK(got_show == 1);
     nsu_instance_release();
     return ok;
 }

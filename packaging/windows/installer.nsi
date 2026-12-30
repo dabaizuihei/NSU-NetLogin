@@ -2,7 +2,7 @@ Unicode True
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.0"
+  !define APP_VERSION "2.1.0"
 !endif
 !ifndef APP_EXE
   !error "APP_EXE is required"
@@ -24,7 +24,7 @@ InstallDirRegKey HKCU "Software\NSU-NetLogin" "InstallDir"
 RequestExecutionLevel user
 Icon "${ICON}"
 UninstallIcon "${ICON}"
-VIProductVersion "2.0.0.0"
+VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "NSU-NetLogin"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "CompanyName" "dabaizuihei"
@@ -45,6 +45,8 @@ VIAddVersionKey "LegalCopyright" "dabaizuihei"
 Section "NSU-NetLogin" SEC_MAIN
   SetShellVarContext current
   SetOutPath "$INSTDIR"
+  nsExec::ExecToLog "taskkill /F /IM NSU-NetLogin.exe"
+  Sleep 800
   File "/oname=NSU-NetLogin.exe" "${APP_EXE}"
   File "/oname=nsu.exe" "${CLI_EXE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -52,7 +54,7 @@ Section "NSU-NetLogin" SEC_MAIN
 
   CreateDirectory "$SMPROGRAMS\NSU-NetLogin"
   CreateShortCut "$SMPROGRAMS\NSU-NetLogin\NSU-NetLogin.lnk" "$INSTDIR\NSU-NetLogin.exe" "" "$INSTDIR\NSU-NetLogin.exe" 0
-  CreateShortCut "$SMPROGRAMS\NSU-NetLogin\NSU CLI.lnk" "$INSTDIR\nsu.exe" "--help" "$INSTDIR\nsu.exe" 0
+  CreateShortCut "$SMPROGRAMS\NSU-NetLogin\NSU CLI.lnk" "$SYSDIR\cmd.exe" '/K ""$INSTDIR\nsu.exe" --help"' "$INSTDIR\nsu.exe" 0
   CreateShortCut "$DESKTOP\NSU-NetLogin.lnk" "$INSTDIR\NSU-NetLogin.exe" "" "$INSTDIR\NSU-NetLogin.exe" 0
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NSU-NetLogin" "DisplayName" "NSU-NetLogin"
@@ -67,6 +69,9 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  nsExec::ExecToLog "taskkill /F /IM NSU-NetLogin.exe"
+  Sleep 1000
+  nsExec::Exec 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-ScheduledTask -TaskName NSU-net-autologin-* -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue"'
   Delete "$INSTDIR\NSU-NetLogin.exe"
   Delete "$INSTDIR\nsu.exe"
   Delete "$INSTDIR\uninstall.exe"

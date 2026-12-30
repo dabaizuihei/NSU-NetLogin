@@ -51,6 +51,9 @@ int nsu_migrate_data_dir(const char *old_dir, const char *new_dir);
 int nsu_file_exists(const char *path);
 int nsu_read_file(const char *path, void *buf, size_t cap, size_t *out_len);
 int nsu_write_file_atomic(const char *path, const void *data, size_t len);
+int nsu_https_download_file(const char *url, const char *dest_path, unsigned timeout_sec, volatile int *cancel_flag, char *final_url, size_t final_url_cap);
+int nsu_update_parse_tag_url(const char *final_url, NsuUpdateInfo *info);
+int nsu_file_sha256_hex(const char *path, char out_hex[65]);
 
 /* json (json.c) */
 typedef struct NsuJsonNode {
@@ -113,4 +116,7 @@ int nsu_instance_impl_notify(const char *key, const char *message);
 /* Test hooks */
 void nsu_test_only_reset_session(void);
 
+int nsu_pick_route_from_ip(const NsuLinks *links, const char *src_ip, NsuAdapter *out);
+
+void nsu_ensure_winsock(void); /* Lazy WSAStartup(2.2) for raw sockets in CLI/GUI/tests; no-op elsewhere. */
 #endif

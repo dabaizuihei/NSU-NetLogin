@@ -474,6 +474,20 @@ void nsu_log_write(const char *message) {
     }
 }
 
+#ifdef _WIN32
+static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK nsu_wsa_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? TRUE : FALSE;
+}
+void nsu_ensure_winsock(void) {
+    InitOnceExecuteOnce(&g_wsa_once, nsu_wsa_once_cb, NULL, NULL);
+}
+#else
+void nsu_ensure_winsock(void) {}
+#endif
+
 uint64_t nsu_tick_ms(void) {
 #ifdef _WIN32
     return (uint64_t)GetTickCount64();

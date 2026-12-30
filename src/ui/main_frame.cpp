@@ -4,7 +4,6 @@
 #endif
 #include "macos_style.h"
 #include "dialogs.h"
-#include "macos_style.h"
 #include <wx/settings.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -83,6 +82,10 @@ static wxString LocalizeCoreErrorText(const wxString &raw) {
         {"无法连接校园网，请检查网络连接、账号及套餐配置", "Cannot reach campus portal. Check network, account and plan"},
         {"校园网要求扫码验证", "QR verification required. Open http://2.2.2.2/ to finish it"},
         {"套餐未唯一匹配或设备达到上限", "Plan not uniquely matched or device limit reached. Check plan name or online devices on WebCC"},
+        {"设备已满员，在线设备数已达上限", "Device limit reached. Disconnect another device on WebCC first or enable kick-on-full"},
+        {"设备已满员，门户拒绝上线", "Device limit reached and login rejected. Disconnect another device first or enable kick-on-full"},
+        {"未找到匹配的套餐", "Saved plan not found for this account. Log in to reload plans and pick a plan"},
+        {"套餐未唯一匹配", "Plan not uniquely matched. Select a specific plan from the profile dropdown first"},
         {"上线请求被门户拒绝", "Connect rejected by portal. Check that the plan belongs to this account"},
         {"设备已满员，自动下线一台在线设备失败", "Device limit reached and kicking a device failed. Check online devices on WebCC"},
         {"校园网尚未确认上线", "Connect not yet confirmed. Check status on WebCC"},
@@ -322,6 +325,10 @@ NsuMainFrame::~NsuMainFrame() {
     settings_notice_timer_.Stop();
     instance_timer_.Stop();
     g_progress_frame.store(nullptr);
+    if (busy_) {
+        nsu_cancel_connect();
+        nsu_cancel_inspect();
+    }
     if (worker_.joinable()) worker_.join();
     if (links_thread_.joinable()) links_thread_.join();
     if (campus_probe_thread_.joinable()) campus_probe_thread_.join();
@@ -1329,8 +1336,9 @@ void NsuMainFrame::UpdateDynamicControls() {
     password_edit_->Enable(true);
     if (package_choice_) package_choice_->Enable(!ui_busy);
     if (login_pkg_btn_) login_pkg_btn_->Enable(!ui_busy);
-    autostart_switch_->Enable(!ui_busy && (configured_ || installed_ != 0));
-    autostart_switch_->SetValue(installed_ > 0);
+    const bool autostart_op_busy = ui_busy && (last_mode_ == OP_AUTOSTART_INSTALL || last_mode_ == OP_UNINSTALL_KEEP);
+    autostart_switch_->Enable((!ui_busy || autostart_op_busy) && (configured_ || installed_ != 0));
+    if (!autostart_op_busy) autostart_switch_->SetValue(installed_ > 0);
     if (startup_show_switch_) {
         startup_show_switch_->SetValue(!show_window_on_startup_);
         startup_show_switch_->Enable(!ui_busy);
@@ -1462,6 +1470,7 @@ void NsuMainFrame::StartCampusProbe() {
     memset(&ad, 0, sizeof(ad));
     if (selected_adapter_.index) ad = selected_adapter_;
     else if (prefer_wifi_ && visible_links_.wifi.index) ad = visible_links_.wifi;
+    else if (nsu_pick_route_adapter(&visible_links_, &ad)) {}
     else if (visible_links_.wired.index) ad = visible_links_.wired;
     else if (visible_links_.wifi.index) ad = visible_links_.wifi;
 
@@ -1571,8 +1580,10 @@ void NsuMainFrame::BeginOperation(int mode, const NsuConfig *explicit_cfg, bool 
         /* Socket binding hint only (direct connect bypassing system proxy); no adapter selection UI. */
         NsuAdapter bind_ad;
         memset(&bind_ad, 0, sizeof(bind_ad));
-        if (visible_links_.wired.index) bind_ad = visible_links_.wired;
-        else if (visible_links_.wifi.index) bind_ad = visible_links_.wifi;
+        if (!nsu_pick_route_adapter(&visible_links_, &bind_ad)) {
+            if (visible_links_.wired.index) bind_ad = visible_links_.wired;
+            else if (visible_links_.wifi.index) bind_ad = visible_links_.wifi;
+        }
         operation_adapter_ = bind_ad;
         selected_adapter_ = bind_ad;
         op.selected = bind_ad;
@@ -1620,6 +1631,7 @@ void NsuMainFrame::BeginOperation(int mode, const NsuConfig *explicit_cfg, bool 
 
 void NsuMainFrame::LaunchOperation(PendingOp op) {
     g_progress_frame.store(this);
+    nsu_reset_connect_cancel();
     worker_ = std::thread([this, op]() mutable {
         NsuOpResult r;
         r.mode = op.mode;
@@ -1637,7 +1649,7 @@ void NsuMainFrame::LaunchOperation(PendingOp op) {
             }
             if (ok) {
                 r.result = NSU_RESULT_OK;
-                r.message = wxString::FromUTF8("账号已保存，建议注册开机自启，也可直接连接"); r.message_en = "Profile saved. Register autostart or connect directly";
+                r.message = wxString::FromUTF8("账号已保存"); r.message_en = "Profile saved";
                 nsu_reset_session();
             } else {
                 r.message = nsu_error[0] ? U(nsu_error) : wxString::FromUTF8("配置保存失败"); r.message_en = nsu_error[0] ? wxString() : wxString("Failed to save profile. Check data folder permissions");
@@ -2955,16 +2967,19 @@ void NsuMainFrame::OnPortal(wxCommandEvent &evt) {
 void NsuMainFrame::OnClose(wxCloseEvent &evt) {
     CommitCheckInterval();
     CommitWindowPosition();
-    if (busy_ || config_open_ || choosing_) {
+    if (resident_ && tray_ok_ && evt.CanVeto()) {
+        /* Closing to tray never kills an ongoing connection. */
+        evt.Veto();
+        Hide();
+        return;
+    }
+    if (config_open_ || choosing_) {
         if (evt.CanVeto()) evt.Veto();
         return;
     }
-    if (resident_ && tray_ok_) {
-        if (evt.CanVeto()) {
-            evt.Veto();
-            Hide();
-            return;
-        }
+    if (busy_) {
+        nsu_cancel_connect();
+        nsu_cancel_inspect();
     }
     destroying_ = true;
     monitor_timer_.Stop();
@@ -3021,8 +3036,12 @@ void NsuMainFrame::OnTrayExit(wxCommandEvent &evt) {
 void NsuMainFrame::OnExit(wxCommandEvent &evt) {
     (void)evt;
     CommitWindowPosition();
-    if (busy_ || config_open_ || choosing_) return;
+    if (config_open_ || choosing_) return;
     if (destroying_) return;
+    if (busy_) {
+        nsu_cancel_connect();
+        nsu_cancel_inspect();
+    }
     resident_ = false;
     if (tray_) {
         tray_->RemoveIcon();

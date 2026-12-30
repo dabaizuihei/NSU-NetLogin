@@ -12,20 +12,20 @@
 
 ## 安装与启动
 
-从 [Releases](https://github.com/dabaizuihei/NSU-NetLogin/releases) 获取对应平台的安装包，按平台安装并启动：
+从 [Releases](https://github.com/dabaizuihei/NSU-NetLogin/releases) 获取对应平台的安装包，或在软件「关于」页点击「检查更新」直接下载并校验更新包。手动安装时按平台运行：
 
-- **Windows**：x64 设备运行 `NSU-NetLogin-v2.0.0-windows-x64-setup.exe`，ARM64 设备运行 `NSU-NetLogin-v2.0.0-windows-arm64-setup.exe`（按当前用户安装，无需管理员权限），开始菜单和桌面会创建快捷方式；程序目录同时包含图形界面程序 `NSU-NetLogin.exe` 和命令行工具 `nsu.exe`。
+- **Windows**：x64 设备运行 `NSU-NetLogin-v2.1.0-windows-x64-setup.exe`，ARM64 设备运行 `NSU-NetLogin-v2.1.0-windows-arm64-setup.exe`（按当前用户安装，无需管理员权限），开始菜单和桌面会创建快捷方式；程序目录同时包含图形界面程序 `NSU-NetLogin.exe` 和命令行工具 `nsu.exe`。
 - **macOS**：打开 DMG，将 `NSU-NetLogin.app` 拖入「应用程序」。未使用开发者证书签名，首次打开如被系统拦截，请在「系统设置 → 隐私与安全性」中允许，或执行：
   ```bash
   xattr -dr com.apple.quarantine /Applications/NSU-NetLogin.app
   ```
 - **Linux**：赋予执行权限后直接运行图形界面：
   ```bash
-  chmod +x NSU-NetLogin-v2.0.0-linux-x86_64.AppImage
-  ./NSU-NetLogin-v2.0.0-linux-x86_64.AppImage
-  # ARM64 设备改用 NSU-NetLogin-v2.0.0-linux-arm64.AppImage
+  chmod +x NSU-NetLogin-v2.1.0-linux-x86_64.AppImage
+  ./NSU-NetLogin-v2.1.0-linux-x86_64.AppImage
+  # ARM64 设备改用 NSU-NetLogin-v2.1.0-linux-arm64.AppImage
   ```
-  AppImage 内的命令行通过 `cli` 子命令调用，例如 `./NSU-NetLogin-v2.0.0-linux-x86_64.AppImage cli self-test`。
+  AppImage 内的命令行通过 `cli` 子命令调用，例如 `./NSU-NetLogin-v2.1.0-linux-x86_64.AppImage cli self-test`。
 
 <br />
 
@@ -132,7 +132,7 @@ nsu logout
 
 ## 持续集成与发布
 
-- `.github/workflows/release.yml`：推送 `main` 分支或手动触发 `workflow_dispatch` 时，在 Windows（x64 / ARM64）、macOS（通用包）与 Linux（x86\_64 / ARM64）五个目标上构建并运行 CTest，生成安装包与 `SHA256SUMS.txt`，并发布/更新 GitHub Release `v2.0.0`。
+- `.github/workflows/release.yml`：推送 `main` 分支时在 Windows（x64 / ARM64）、macOS（通用包）与 Linux（x86\_64 / ARM64）五个目标上构建并运行 CTest（仅验证不发布）；推送与 CMakeLists 版本一致的 `v*` 标签或手动触发 `workflow_dispatch` 时，额外生成安装包与 `SHA256SUMS.txt`，并发布/更新对应 `v` 版本号的 GitHub Release。
 
 <br />
 
@@ -154,3 +154,9 @@ CMakeLists.txt   跨平台构建与 CTest 测试定义
 2. **结果以现场网络为准**：离线自检已覆盖协议模拟、DES 向量、配置加解密与损坏拒绝、JSON/JSONP 解析、网卡匹配等；真实上下线、电话验证、插拔切换与重启自启仍需在校园网现场环境中确认，最终结果以校园网认证系统显示为准。
 3. **保持网络环境**：需要保持电脑不睡眠以维持后台检测与自动重连；切换网络环境后程序会自动重新识别网卡。
 4. **账号凭证安全**：校园网密码请妥善保管，本项目始终以加密形式将密码写入 `config.native`，但也请勿将个人配置文件或日志分享给他人。测试时建议用环境变量 `NSU_DATA_DIR` 指向独立目录，避免覆盖日常配置。
+
+<br />
+
+## 原作者
+
+- **原版作者**：L1Xu4n — [L1Xu4n/NSU-net-autologin](https://github.com/L1Xu4n/NSU-net-autologin)

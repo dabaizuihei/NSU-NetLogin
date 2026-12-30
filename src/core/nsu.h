@@ -13,7 +13,9 @@
 extern "C" {
 #endif
 
-#define NSU_VERSION "2.0.0"
+#ifndef NSU_VERSION
+#define NSU_VERSION "2.1.0"
+#endif
 #define NSU_REPOSITORY_URL "https://github.com/dabaizuihei/NSU-NetLogin"
 #define NSU_ORIGINAL_URL "https://github.com/L1Xu4n/NSU-net-autologin"
 #define NSU_PORTAL_URL "http://2.2.2.2/"
@@ -93,6 +95,7 @@ typedef struct {
 #define NSU_WIFI 2
 
 int nsu_network_links(NsuLinks *links);
+int nsu_pick_route_adapter(const NsuLinks *links, NsuAdapter *out);
 int nsu_same_adapter(const NsuAdapter *a, const NsuAdapter *b);
 int nsu_mac_matches(const char *portal_mac, const char *local_mac);
 
@@ -126,8 +129,12 @@ int nsu_mac_matches(const char *portal_mac, const char *local_mac);
 typedef void (*NsuProgress)(int stage);
 
 void nsu_reset_session(void);
-/* Ask an in-flight NSU_ACTION_INSPECT in another thread to abort promptly (no-op for connect/login). */
+/* Ask an in-flight NSU_ACTION_INSPECT in another thread to abort promptly. */
 void nsu_cancel_inspect(void);
+/* Abort an in-flight nsu_connect retry/wait loop from another thread (e.g. app quit).
+ * Remains set until nsu_reset_connect_cancel() is called before launching the next operation. */
+void nsu_cancel_connect(void);
+void nsu_reset_connect_cancel(void);
 /*
  * Direct socket probe (no proxy) to http://2.2.2.2/ verifying HTTP 200 and the WebCC login page.
  * Returns 1 when inside the NSU campus portal environment, 0 otherwise.
@@ -151,6 +158,33 @@ void nsu_set_kick_on_full(int enabled);
  * status->name/package are always cleared (session name may belong to another online user). */
 int nsu_login_list_packages(const NsuConfig *c, char packages[][512], int max_count, int *count,
                             NsuSessionState *status);
+
+/* --------------------------------------------------------- software update (GitHub Releases) */
+
+typedef struct NsuUpdateInfo {
+    int available;              /* 1 when release tag version is newer than NSU_VERSION */
+    char version[32];           /* numeric version e.g. "2.1.0" */
+    char tag[64];               /* release tag_name e.g. "v2.1.0" */
+    char asset_name[128];       /* matched update package filename for current platform/arch */
+    char asset_url[1024];       /* browser_download_url in NSU-NetLogin GitHub Releases */
+    char sums_url[1024];        /* browser_download_url of SHA256SUMS.txt in same release */
+} NsuUpdateInfo;
+
+/* Semver core compare (ignores leading v and prerelease suffix): 1 if a>b, -1 if a<b, 0 if equal. */
+int nsu_version_compare(const char *a, const char *b);
+/* Parse GitHub latest-release JSON offline. Requires tag version match for package asset filename.
+ * Returns 1 on valid release metadata (inspect info->available), 0 on invalid metadata/error. */
+int nsu_update_parse_release(const char *json_text, const char *asset_key, NsuUpdateInfo *info);
+/* Query https://api.github.com/repos/dabaizuihei/NSU-NetLogin/releases/latest via HTTPS. */
+int nsu_update_check(NsuUpdateInfo *info);
+/* Download matched package from repo release + verify SHA256 from release SHA256SUMS.txt.
+ * Writes verified local file path into out_path. cancel_flag optional (nonzero aborts). */
+int nsu_update_download(const NsuUpdateInfo *info, char *out_path, size_t out_cap, volatile int *cancel_flag);
+/* Launch installer / open DMG / replace AppImage after verification.
+ * Returns 1 = NSIS installer started (caller should quit app so files can be replaced);
+ *         2 = macOS DMG opened; 3 = AppImage replaced in place; 4 = saved only (non-AppImage);
+ *         0 = failed (nsu_error set). */
+int nsu_update_apply(const char *pkg_path);
 
 /* ----------------------------------------------------------------- autostart */
 

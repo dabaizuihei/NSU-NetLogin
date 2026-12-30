@@ -180,80 +180,6 @@ int nsu_network_links(NsuLinks *links) {
 #ifndef _WIN32
     int probe = socket(AF_INET, SOCK_DGRAM, 0);
 #endif
-#if defined(__APPLE__)
-    /* macOS 26+ returns 02:00:00:00:00:00 for link addresses through getifaddrs().
-       Fall back to the system's own ifconfig output, which reports the real address. */
-    {
-        int need_fallback = 0;
-        for (int i = 0; i < ncand; i++) {
-            if (!strncmp(cands[i].name, "en", 2) &&
-                (!cands[i].mac[0] || !strcmp(cands[i].mac, "020000000000")))
-                need_fallback = 1;
-        }
-        if (need_fallback) {
-            FILE *fp = popen("/sbin/ifconfig -a 2>/dev/null", "r");
-            if (fp) {
-                char line[256];
-                char current[IFNAMSIZ] = "";
-                while (fgets(line, sizeof(line), fp)) {
-                    if (line[0] && line[0] != ' ' && line[0] != '\t') {
-                        char *colon = strchr(line, ':');
-                        if (colon) {
-                            *colon = '\0';
-                            nsu_strlcpy(current, line, sizeof(current));
-                        }
-                    } else {
-                        const char *p = strstr(line, "ether ");
-                        unsigned int b[6];
-                        if (p && sscanf(p + 6, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3],
-                                        &b[4], &b[5]) == 6) {
-                            unsigned char mb[6];
-                            for (int k = 0; k < 6; k++) mb[k] = (unsigned char)b[k];
-                            for (int i = 0; i < ncand; i++)
-                                if (!strcmp(cands[i].name, current)) fill_mac(cands[i].mac, mb);
-                        }
-                    }
-                }
-                pclose(fp);
-            }
-            /* The OS may also mask ifconfig for unsigned/ad-hoc binaries; networksetup still
-               reports the hardware address, which is the best available fallback. */
-            FILE *ns = popen("/usr/sbin/networksetup -listallhardwareports 2>/dev/null", "r");
-            if (ns) {
-                char line[256];
-                char device[IFNAMSIZ] = "";
-                while (fgets(line, sizeof(line), ns)) {
-                    if (!strncmp(line, "Device:", 7)) {
-                        const char *p = line + 7;
-                        while (*p == ' ' || *p == '\t') p++;
-                        nsu_strlcpy(device, p, sizeof(device));
-                        char *nl = strpbrk(device, "\r\n");
-                        if (nl) *nl = '\0';
-                    } else {
-                        const char *p = strstr(line, "Ethernet Address:");
-                        unsigned int b[6];
-                        if (p && device[0] &&
-                            sscanf(p + strlen("Ethernet Address:"), " %x:%x:%x:%x:%x:%x", &b[0],
-                                   &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
-                            unsigned char mb[6];
-                            for (int k = 0; k < 6; k++) mb[k] = (unsigned char)b[k];
-                            if (b[0] || b[1] || b[2] || b[3] || b[4] || b[5]) {
-                                for (int i = 0; i < ncand; i++) {
-                                    if (!strcmp(cands[i].name, device) &&
-                                        (!cands[i].mac[0] || !strcmp(cands[i].mac, "020000000000")))
-                                        fill_mac(cands[i].mac, mb);
-                                }
-                            }
-                        }
-                    }
-                }
-                pclose(ns);
-            }
-            for (int i = 0; i < ncand; i++)
-                if (!strcmp(cands[i].mac, "020000000000")) cands[i].mac[0] = '\0';
-        }
-    }
-#endif
     for (int i = 0; i < ncand; i++) {
         IfCandidate *c = &cands[i];
         if (c->index <= 0)
@@ -293,8 +219,8 @@ int nsu_network_links(NsuLinks *links) {
             }
         }
 #endif
-        if (!c->mac[0] || (!strcmp(c->mac, "000000000000")))
-            continue; /* exclude virtual/tunnel interfaces without a real MAC */
+        if (!strcmp(c->mac, "000000000000") || !strcmp(c->mac, "020000000000"))
+            c->mac[0] = '\0'; /* MAC is diagnostic only; never filter NICs or route by MAC */
         if (c->connected) {
             if (c->kind == NSU_WIFI)
                 links->wifi_connected = 1;
@@ -319,3 +245,77 @@ int nsu_network_links(NsuLinks *links) {
 }
 
 #endif
+
+int nsu_pick_route_from_ip(const NsuLinks *links, const char *src_ip, NsuAdapter *out) {
+    if (!links || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (src_ip && *src_ip) {
+        if (links->wired.index && links->wired.ip[0] && !strcmp(links->wired.ip, src_ip)) {
+            *out = links->wired;
+            return 1;
+        }
+        if (links->wifi.index && links->wifi.ip[0] && !strcmp(links->wifi.ip, src_ip)) {
+            *out = links->wifi;
+            return 1;
+        }
+    }
+    if (links->wifi_connected && links->wifi.index && links->wifi.ip[0]) {
+        *out = links->wifi;
+        return 1;
+    }
+    if (links->wired_connected && links->wired.index && links->wired.ip[0]) {
+        *out = links->wired;
+        return 1;
+    }
+    if (links->wired.index && links->wired.ip[0]) {
+        *out = links->wired;
+        return 1;
+    }
+    if (links->wifi.index && links->wifi.ip[0]) {
+        *out = links->wifi;
+        return 1;
+    }
+    return 0;
+}
+
+static int route_source_ipv4(char *out, size_t cap) {
+#ifdef _WIN32
+    nsu_ensure_winsock();
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int llen = (int)sizeof(struct sockaddr_in);
+    if (s == INVALID_SOCKET) return 0;
+#else
+    nsu_ensure_winsock();
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    socklen_t llen = (socklen_t)sizeof(struct sockaddr_in);
+    if (s < 0) return 0;
+#endif
+    struct sockaddr_in dst, local;
+    int ok = 0;
+    memset(&dst, 0, sizeof(dst));
+    memset(&local, 0, sizeof(local));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(80);
+    dst.sin_addr.s_addr = htonl(0x02020202u); /* 2.2.2.2 - UDP connect sends no packets */
+    if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0 &&
+        getsockname(s, (struct sockaddr *)&local, &llen) == 0 && local.sin_addr.s_addr != 0) {
+#ifdef _WIN32
+        if (InetNtopA(AF_INET, &local.sin_addr, out, cap) != NULL) ok = 1;
+#else
+        if (inet_ntop(AF_INET, &local.sin_addr, out, (socklen_t)cap) != NULL) ok = 1;
+#endif
+    }
+#ifdef _WIN32
+    closesocket(s);
+#else
+    close(s);
+#endif
+    return ok && out && out[0] != '\0';
+}
+
+int nsu_pick_route_adapter(const NsuLinks *links, NsuAdapter *out) {
+    char src_ip[48] = "";
+    if (!links || !out) return 0;
+    if (!route_source_ipv4(src_ip, sizeof(src_ip))) src_ip[0] = '\0';
+    return nsu_pick_route_from_ip(links, src_ip, out);
+}

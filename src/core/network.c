@@ -79,38 +79,43 @@ static int request(NsuTransport *conn, const char *body, NsuJson *j) {
 static volatile LONG g_inspect_cancel;
 static void set_inspect_cancel(int v) { InterlockedExchange(&g_inspect_cancel, v ? 1 : 0); }
 static int get_inspect_cancel(void) { return (int)InterlockedCompareExchange(&g_inspect_cancel, 0, 0); }
+static volatile LONG g_connect_cancel;
+static void set_connect_cancel(int v) { InterlockedExchange(&g_connect_cancel, v ? 1 : 0); }
+static int get_connect_cancel(void) { return (int)InterlockedCompareExchange(&g_connect_cancel, 0, 0); }
 #else
 static volatile int g_inspect_cancel;
 static void set_inspect_cancel(int v) { __atomic_store_n(&g_inspect_cancel, v, __ATOMIC_SEQ_CST); }
 static int get_inspect_cancel(void) { return __atomic_load_n(&g_inspect_cancel, __ATOMIC_SEQ_CST); }
+static volatile int g_connect_cancel;
+static void set_connect_cancel(int v) { __atomic_store_n(&g_connect_cancel, v, __ATOMIC_SEQ_CST); }
+static int get_connect_cancel(void) { return __atomic_load_n(&g_connect_cancel, __ATOMIC_SEQ_CST); }
 #endif
 
 void nsu_cancel_inspect(void) { set_inspect_cancel(1); }
+void nsu_cancel_connect(void) { set_connect_cancel(1); }
+void nsu_reset_connect_cancel(void) { set_connect_cancel(0); }
 
-/* Returns 1 when full sleep completed, 0 when cancelled by nsu_cancel_inspect (inspect calls only). */
+static int get_any_cancel(void) { return get_inspect_cancel() || get_connect_cancel(); }
+
+/* Returns 1 when full sleep completed, 0 when cancelled. Sleeps in <=100ms chunks so quitting
+ * the app never waits through long 3s/20s retry pauses. */
 static int pause_ms(unsigned ms, int cancellable) {
-    if (!cancellable) {
-        if (!test_replies)
-            nsu_sleep_ms(ms);
-        else
-            test_clock += ms;
-        return 1;
-    }
-    if (get_inspect_cancel())
+    (void)cancellable;
+    if (get_any_cancel())
         return 0;
     if (test_replies) {
         test_clock += ms;
-        return 1;
+        return get_any_cancel() ? 0 : 1;
     }
     unsigned done_ms = 0;
     while (done_ms < ms) {
         unsigned chunk = (ms - done_ms > 100u) ? 100u : (ms - done_ms);
-        if (get_inspect_cancel())
+        if (get_any_cancel())
             return 0;
         nsu_sleep_ms(chunk);
         done_ms += chunk;
     }
-    return get_inspect_cancel() ? 0 : 1;
+    return get_any_cancel() ? 0 : 1;
 }
 
 static uint64_t network_ticks(void) { return test_replies ? test_clock : nsu_tick_ms(); }
@@ -244,7 +249,7 @@ int nsu_connect(const NsuConfig *c, int action, NsuProgress progress, const NsuA
     until = network_ticks() + (check_only ? 0 : (inspect_only ? 8000 : 180000));
 authenticate:
     do {
-        if (inspect_only && get_inspect_cancel()) {
+        if (get_connect_cancel() || (inspect_only && get_inspect_cancel())) {
             r = NSU_RESULT_BUSY;
             goto done;
         }
@@ -252,13 +257,13 @@ authenticate:
             NsuLinks links;
             memset(&links, 0, sizeof(links));
             if (nsu_network_links(&links)) {
-                conn->adapter = links.wired.index ? links.wired : links.wifi;
+                nsu_pick_route_adapter(&links, &conn->adapter);
             }
         }
         r = request(conn, "{\"DoWhat\":\"Check\"}", j);
         if (r != NSU_RESULT_FAILED)
             break;
-        if (inspect_only && get_inspect_cancel()) {
+        if (get_connect_cancel() || (inspect_only && get_inspect_cancel())) {
             r = NSU_RESULT_BUSY;
             goto done;
         }
@@ -436,8 +441,12 @@ authenticate:
         }
     }
     if (!nsu_package_name(j, c, package, sizeof(package))) {
-        nsu_strlcpy(nsu_error, "套餐未唯一匹配或设备达到上限，请调整完整套餐名，或在网页检查在线设备",
-                    NSU_ERROR_CAP);
+        if (oia_full(j))
+            nsu_strlcpy(nsu_error, "设备已满员，在线设备数已达上限，请先手动下线一台设备或开启满员踢下线", NSU_ERROR_CAP);
+        else if (c->package[0])
+            nsu_strlcpy(nsu_error, "未找到匹配的套餐，请重新获取并选择该账号下的具体套餐", NSU_ERROR_CAP);
+        else
+            nsu_strlcpy(nsu_error, "套餐未唯一匹配，请在账号配置下拉框中选择该账号的具体套餐后重试", NSU_ERROR_CAP);
         r = NSU_RESULT_FAILED;
         goto done;
     }
@@ -468,7 +477,11 @@ authenticate:
         snprintf(body, sizeof(body), "{\"DoWhat\":\"ReConnect\",\"Token\":%s}", qtoken);
         until = network_ticks() + (uint64_t)seconds * 1000u;
         do {
-            if (!pause_ms(1000, inspect_only)) {
+            if (get_connect_cancel() || (inspect_only && get_inspect_cancel())) {
+                r = NSU_RESULT_BUSY;
+                goto done;
+            }
+            if (!pause_ms(1000, 1)) {
                 r = NSU_RESULT_BUSY;
                 goto done;
             }
@@ -486,13 +499,19 @@ authenticate:
         const char *omsg = nsu_json_str(j, nsu_json_prop(j, 1, "Message"));
         if (omsg && *omsg)
             snprintf(nsu_error, NSU_ERROR_CAP, "%s", omsg);
+        else if (oia_full(j))
+            nsu_strlcpy(nsu_error, "设备已满员，门户拒绝上线，请先手动下线一台设备或开启满员踢下线", NSU_ERROR_CAP);
         else
-            nsu_strlcpy(nsu_error, "上线请求被门户拒绝，请检查套餐是否属于该账号", NSU_ERROR_CAP);
+            nsu_strlcpy(nsu_error, "上线请求被门户拒绝，请检查所选套餐是否有效或属于该账号", NSU_ERROR_CAP);
         r = NSU_RESULT_FAILED;
         goto done;
     }
     opened_here = 1;
     for (i = 0; i < 10; i++) {
+        if (get_connect_cancel() || (inspect_only && get_inspect_cancel())) {
+            r = NSU_RESULT_BUSY;
+            goto done;
+        }
         r = request(conn, "{\"DoWhat\":\"GetInfo\"}", j);
         if (r)
             goto done;
@@ -565,7 +584,7 @@ int nsu_login_list_packages(const NsuConfig *c, char packages[][512], int max_co
         if (!test_replies && !conn->adapter.index) {
             NsuLinks links;
             memset(&links, 0, sizeof(links));
-            if (nsu_network_links(&links)) conn->adapter = links.wired.index ? links.wired : links.wifi;
+            if (nsu_network_links(&links)) nsu_pick_route_adapter(&links, &conn->adapter);
         }
         r = request(conn, "{\"DoWhat\":\"Check\"}", j);
         if (r != NSU_RESULT_FAILED) break;
@@ -918,6 +937,26 @@ int nsu_protocol_tests(void) {
             }
             nsu_set_kick_on_full(0);
             test_close_ip_expected = NULL;
+            {
+                /* Item 20: full OIA with kick off reports device-full reason (never merged package wording) */
+                const char *full_a[] = {"Check", "Login", "GetInfo"};
+                const char *full_r[] = {yes, yes, full_off};
+                if (scenario(&c, full_a, full_r, 3, NSU_RESULT_FAILED) != 1 ||
+                    !strstr(nsu_error, "设备已满员") || strstr(nsu_error, "套餐未唯一匹配")) fail += 1;
+                /* Item 20: non-full OIA with ambiguous package reports package-only reason */
+                const char *ambig_info = "{\"Result\":true,\"Data\":{\"IP\":\"100.64.0.9\",\"OIA\":[{\"IP\":\"100.64.0.10\"}],\"MOC\":2,"
+                                        "\"KXTC\":[{\"套餐名称\":\"pkg-a\"},{\"套餐名称\":\"pkg-b\"}]}}";
+                const char *ambig_r[] = {yes, yes, ambig_info};
+                char saved_pkg[512], saved_provider[64];
+                nsu_strlcpy(saved_pkg, c.package, sizeof(saved_pkg));
+                nsu_strlcpy(saved_provider, c.provider, sizeof(saved_provider));
+                c.package[0] = '\0';
+                nsu_strlcpy(c.provider, "无此运营商", sizeof(c.provider));
+                if (scenario(&c, full_a, ambig_r, 3, NSU_RESULT_FAILED) != 1 ||
+                    !strstr(nsu_error, "套餐未唯一匹配") || strstr(nsu_error, "设备已满员")) fail += 1;
+                nsu_strlcpy(c.package, saved_pkg, sizeof(c.package));
+                nsu_strlcpy(c.provider, saved_provider, sizeof(c.provider));
+            }
             test_selected = test_wifi = NULL;
             test_close_ip_expected = NULL;
             test_action = NSU_ACTION_CONNECT;
@@ -978,6 +1017,32 @@ int nsu_protocol_tests(void) {
         test_replies = NULL;
         if (!(cr1 == NSU_RESULT_BUSY && cr_index == 0) || !(cr2 == NSU_RESULT_OK && cr2_index == 2)) {
             fprintf(stderr, "cancel test mismatch: cr1=%d cr_index=%d cr2=%d cr2_index=%d\n", cr1, cr_index, cr2, cr2_index);
+            fail += 1;
+        }
+    }
+    /* Item 18: connect cancel aborts any nsu_connect action immediately and stays set until reset. */
+    {
+        const char *ca2[] = {"Check"};
+        const char *cr3[] = {"{\"Result\":true}"};
+        NsuConfig cc2;
+        memset(&cc2, 0, sizeof(cc2));
+        test_actions = ca2;
+        test_count = 1;
+        test_mismatch = 0;
+        test_clock = 0;
+        test_close_ip_expected = NULL;
+        test_replies = cr3;
+        test_index = 0;
+        nsu_cancel_connect();
+        int cc_r1 = nsu_connect(&cc2, NSU_ACTION_CONNECT, NULL, NULL, NULL, &test_session);
+        int cc_i1 = test_index;
+        nsu_reset_connect_cancel();
+        test_index = 0;
+        int cc_r2 = nsu_connect(&cc2, NSU_ACTION_CHECK_ONLY, NULL, NULL, NULL, &test_session);
+        test_replies = NULL;
+        nsu_reset_connect_cancel();
+        if (!(cc_r1 == NSU_RESULT_BUSY && cc_i1 == 0) || cc_r2 != NSU_RESULT_OK) {
+            fprintf(stderr, "connect cancel mismatch: r1=%d i1=%d r2=%d\n", cc_r1, cc_i1, cc_r2);
             fail += 1;
         }
     }

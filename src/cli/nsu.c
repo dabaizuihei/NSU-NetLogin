@@ -252,10 +252,9 @@ static int pick_bind_adapter(const NsuLinks *links, int choice, NsuAdapter *sele
         *selected = links->wifi;
     } else if (choice == 1 && links->wired.index) {
         *selected = links->wired;
-    } else if (links->wired.index) {
-        *selected = links->wired;
-    } else if (links->wifi.index) {
-        *selected = links->wifi;
+    } else if (!nsu_pick_route_adapter(links, selected)) {
+        if (links->wired.index) *selected = links->wired;
+        else if (links->wifi.index) *selected = links->wifi;
     }
     return selected->index != 0;
 }
