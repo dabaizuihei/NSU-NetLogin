@@ -2,7 +2,7 @@ Unicode True
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.1.2"
+  !define APP_VERSION "2.1.3"
 !endif
 !ifndef APP_EXE
   !error "APP_EXE is required"

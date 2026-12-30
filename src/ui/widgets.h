@@ -153,6 +153,7 @@ public:
     ModernButton(wxWindow *parent, wxWindowID id, const wxString &label, Kind kind = Primary,
                  int height_dip = 40);
 
+    bool Enable(bool enable = true) override;
     void SetStyleKind(Kind kind) { kind_ = kind; Refresh(); }
     void SetPaletteColors(const UiPalette &pal) { pal_ = pal; outer_bg_ = pal.card; Refresh(); }
     void SetLabel(const wxString &label) override { wxWindow::SetLabel(label); InvalidateBestSize(); Refresh(); }

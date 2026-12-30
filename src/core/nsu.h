@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 #ifndef NSU_VERSION
-#define NSU_VERSION "2.1.2"
+#define NSU_VERSION "2.1.3"
 #endif
 #define NSU_REPOSITORY_URL "https://github.com/dabaizuihei/NSU-NetLogin"
 #define NSU_ORIGINAL_URL "https://github.com/L1Xu4n/NSU-net-autologin"
@@ -106,6 +106,8 @@ int nsu_mac_matches(const char *portal_mac, const char *local_mac);
 #define NSU_ACTION_DISCONNECT 2
 #define NSU_ACTION_INSPECT 3
 #define NSU_ACTION_RELOGIN 4
+/* Phone-verification pending retry: probe + OpenNet only, never resend password Login. */
+#define NSU_ACTION_PHONE_RETRY 5
 
 #define NSU_STAGE_CHECKING 0
 #define NSU_STAGE_WAITING 1
@@ -142,7 +144,8 @@ void nsu_reset_connect_cancel(void);
 int nsu_campus_probe(const NsuAdapter *adapter);
 /*
  * Runs the same bounded portal protocol as the original Windows version.
- * action: NSU_ACTION_CONNECT / CHECK_ONLY / DISCONNECT / INSPECT / RELOGIN (re-authenticate target account).
+ * action: NSU_ACTION_CONNECT / CHECK_ONLY / DISCONNECT / INSPECT / RELOGIN (re-authenticate target account)
+ *         / PHONE_RETRY (reuse authenticated session, retry OpenNet without repeating Login).
  * selected: adapter to bind (NULL lets the function discover one from physical links).
  * old_wifi: the other adapter whose matching local session should be closed before switching.
  * status: optional session state output.

@@ -387,6 +387,18 @@ ModernButton::ModernButton(wxWindow *parent, wxWindowID id, const wxString &labe
     Bind(wxEVT_ENTER_WINDOW, &ModernButton::OnEnter, this);
 }
 
+bool ModernButton::Enable(bool enable) {
+    bool changed = (IsEnabled() != enable);
+    bool ok = wxPanel::Enable(enable);
+    if (changed || !enable) {
+        if (!enable) { hover_ = false; pressed_ = false; }
+        SetCursor(wxCursor(enable ? wxCURSOR_HAND : wxCURSOR_ARROW));
+        Refresh();
+        Update();
+    }
+    return ok;
+}
+
 wxSize ModernButton::DoGetBestSize() const {
     wxClientDC dc(const_cast<ModernButton *>(this));
     dc.SetFont(BoldFont(this));
@@ -401,17 +413,18 @@ void ModernButton::OnPaint(wxPaintEvent &) {
     wxColour bg, fg, border = pal_.border;
     bool enabled = IsEnabled();
     if (kind_ == Primary) {
-        bg = !enabled ? (pal_.dark ? wxColour(40, 60, 88) : wxColour(191, 219, 254))
+        bg = !enabled ? (pal_.dark ? wxColour(44, 53, 67) : wxColour(226, 232, 240))
                      : (pressed_ ? pal_.accent_hover : (hover_ ? pal_.accent_hover : pal_.accent));
-        fg = enabled ? pal_.accent_text : pal_.faint;
+        fg = enabled ? pal_.accent_text : (pal_.dark ? wxColour(132, 145, 163) : wxColour(120, 133, 150));
         border = bg;
     } else if (kind_ == Secondary) {
-        bg = !enabled ? pal_.card : (hover_ ? pal_.card_alt : pal_.card);
-        fg = enabled ? pal_.text : pal_.faint;
+        bg = !enabled ? (pal_.dark ? wxColour(29, 37, 49) : wxColour(240, 243, 248))
+                      : (hover_ ? pal_.card_alt : pal_.card);
+        fg = enabled ? pal_.text : pal_.muted;
         border = hover_ && enabled ? pal_.accent : pal_.border;
     } else {
         bg = hover_ && enabled ? pal_.card_alt : pal_.card;
-        fg = enabled ? pal_.accent : pal_.faint;
+        fg = enabled ? pal_.accent : pal_.muted;
         border = bg;
     }
     dc.SetBackground(wxBrush(outer_bg_));
@@ -451,12 +464,20 @@ void ModernButton::OnLeftUp(wxMouseEvent &evt) {
 void ModernButton::OnLeave(wxMouseEvent &evt) {
     hover_ = false;
     pressed_ = false;
+    SetCursor(wxCursor(IsEnabled() ? wxCURSOR_HAND : wxCURSOR_ARROW));
     Refresh();
     evt.Skip();
 }
 
 void ModernButton::OnEnter(wxMouseEvent &evt) {
+    if (!IsEnabled()) {
+        hover_ = false;
+        SetCursor(wxCursor(wxCURSOR_ARROW));
+        evt.Skip();
+        return;
+    }
     hover_ = true;
+    SetCursor(wxCursor(wxCURSOR_HAND));
     Refresh();
     evt.Skip();
 }

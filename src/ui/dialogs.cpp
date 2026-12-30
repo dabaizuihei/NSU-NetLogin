@@ -13,7 +13,7 @@
 
 static bool LaunchChromiumDirect(const wxString &exe, const wxString &profile_dir) {
     if (exe.empty() || !wxFileName::FileExists(exe)) return false;
-    wxString cmd = wxString::Format("\"%s\" --no-proxy-server --user-data-dir=\"%s\" \"%s\"",
+    wxString cmd = wxString::Format("\"%s\" --incognito --no-proxy-server --user-data-dir=\"%s\" \"%s\"",
                                    exe, profile_dir, wxString::FromUTF8(NSU_PORTAL_URL));
     return wxExecute(cmd, wxEXEC_ASYNC) != 0;
 }

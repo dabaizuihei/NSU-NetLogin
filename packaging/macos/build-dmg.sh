@@ -4,7 +4,7 @@
 set -euo pipefail
 
 APP="${1:?path to NSU-NetLogin.app}"
-VERSION="${2:-2.1.2}"
+VERSION="${2:-2.1.3}"
 OUT_FILE="${3:-NSU-NetLogin-v${VERSION}-macos-universal.dmg}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC_ICON="$ROOT/packaging/assets/logo.png"
@@ -126,7 +126,19 @@ OSA
 done
 
 sync
-hdiutil detach "$ATTACHED_DEV" -quiet
+# Detach with retries and force fallback: Finder / QuickLook can briefly hold the volume busy
+# right after osascript layout (hdiutil exit code 16 = EBUSY).
+detached=0
+for _attempt in 1 2 3 4 5; do
+    if hdiutil detach "$ATTACHED_DEV" -quiet; then
+        detached=1
+        break
+    fi
+    sleep 2
+done
+if [ "$detached" -ne 1 ]; then
+    hdiutil detach "$ATTACHED_DEV" -force -quiet
+fi
 ATTACHED_DEV=""
 
 mkdir -p "$(dirname "$OUT_FILE")"

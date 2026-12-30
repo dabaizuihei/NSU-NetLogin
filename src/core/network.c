@@ -218,6 +218,7 @@ int nsu_connect(const NsuConfig *c, int action, NsuProgress progress, const NsuA
     int waiting = 0, disconnect_sent = 0;
     int check_only = action == NSU_ACTION_CHECK_ONLY;
     int inspect_only = action == NSU_ACTION_INSPECT, authenticated = 0;
+    int phone_retry = action == NSU_ACTION_PHONE_RETRY;
     int force_relogin = (action == NSU_ACTION_RELOGIN);
     int opened_here = 0;
     int offline_checks = 0;
@@ -227,7 +228,7 @@ int nsu_connect(const NsuConfig *c, int action, NsuProgress progress, const NsuA
     (void)old_wifi;
     memset(close_ip, 0, sizeof(close_ip));
     if (!inspect_only) set_inspect_cancel(0);
-    nsu_set_error("无法连接校园网，请检查网络连接、账号及套餐配置");
+    nsu_set_error("无法连接，请稍后再试");
     if (status) {
         status->selected = status->other = -1;
         status->name[0] = '\0'; status->package[0] = '\0'; status->group[0] = '\0';
@@ -246,7 +247,7 @@ int nsu_connect(const NsuConfig *c, int action, NsuProgress progress, const NsuA
     }
     if (!check_only && progress)
         progress(NSU_STAGE_CHECKING);
-    until = network_ticks() + (check_only ? 0 : (inspect_only ? 8000 : 180000));
+    until = network_ticks() + (check_only ? 0 : ((inspect_only || phone_retry) ? 8000 : 180000));
 authenticate:
     do {
         if (get_connect_cancel() || (inspect_only && get_inspect_cancel())) {
@@ -278,7 +279,7 @@ authenticate:
                             NSU_ERROR_CAP);
             goto done;
         }
-        if (!pause_ms(inspect_only ? 800 : 3000, inspect_only)) {
+        if (!pause_ms((inspect_only || phone_retry) ? 800 : 3000, 1)) {
             r = NSU_RESULT_BUSY;
             goto done;
         }
@@ -293,7 +294,7 @@ authenticate:
     /* CONNECT/RELOGIN always perform a fresh password Login even when Check returns Result:true
      * ("已上线IP，免认证" or "已登录IP，免认证"), because that IP's auth context may belong to another
      * account. Login itself never kicks an online session off. DISCONNECT never needs Login. */
-    if (!inspect_only && action != NSU_ACTION_DISCONNECT &&
+    if (!inspect_only && action != NSU_ACTION_DISCONNECT && action != NSU_ACTION_PHONE_RETRY &&
         (action == NSU_ACTION_CONNECT || action == NSU_ACTION_RELOGIN || !check_ok || force_relogin)) {
         if (!strcmp(nsu_json_str(j, nsu_json_prop(j, 1, "Result")), "needQRLogin")) {
             nsu_strlcpy(nsu_error, "校园网要求扫码验证，请打开 http://2.2.2.2/ 手动完成", NSU_ERROR_CAP);
@@ -382,6 +383,27 @@ authenticate:
             goto done;
         }
         disconnect_sent = 1;
+        if (action == NSU_ACTION_DISCONNECT) {
+            /* Confirm offline via GetInfo only; never loop back to Check every second. */
+            for (i = 0; i < 5; i++) {
+                if (!pause_ms(1000, 1)) {
+                    r = NSU_RESULT_BUSY;
+                    goto done;
+                }
+                r = request(conn, "{\"DoWhat\":\"GetInfo\"}", j);
+                if (r)
+                    goto done;
+                if (nsu_online(j) == 0) {
+                    fill_status_info(status, j, 0);
+                    r = NSU_RESULT_OK;
+                    goto done;
+                }
+            }
+            fill_status_info(status, j, nsu_online(j) == 1 ? 1 : 0);
+            nsu_strlcpy(nsu_error, "校园网尚未确认下线，请在网页检查后重试", NSU_ERROR_CAP);
+            r = NSU_RESULT_FAILED;
+            goto done;
+        }
         if (!pause_ms(1000, inspect_only)) {
             r = NSU_RESULT_BUSY;
             goto done;
@@ -442,7 +464,7 @@ authenticate:
     }
     if (!nsu_package_name(j, c, package, sizeof(package))) {
         if (oia_full(j))
-            nsu_strlcpy(nsu_error, "设备已满员，在线设备数已达上限，请先手动下线一台设备或开启满员踢下线", NSU_ERROR_CAP);
+            nsu_strlcpy(nsu_error, "在线设备数已达上限", NSU_ERROR_CAP);
         else if (c->package[0])
             nsu_strlcpy(nsu_error, "未找到匹配的套餐，请重新获取并选择该账号下的具体套餐", NSU_ERROR_CAP);
         else
@@ -481,7 +503,7 @@ authenticate:
                 r = NSU_RESULT_BUSY;
                 goto done;
             }
-            if (!pause_ms(1000, 1)) {
+            if (!pause_ms(2000, 1)) {
                 r = NSU_RESULT_BUSY;
                 goto done;
             }
@@ -943,24 +965,45 @@ int nsu_protocol_tests(void) {
                 c = saved_c;
                 memset(&saved_c, 0, sizeof(saved_c));
             }
+            test_action = NSU_ACTION_PHONE_RETRY;
+            {
+                /* Phone-verify pending retry reuses authenticated session: never sends password Login. */
+                const char *pr_wait_a[] = {"Check", "GetInfo", "OpenNet"};
+                const char *pr_wait_r[] = {yes, router_off, verify};
+                test_close_ip_expected = NULL;
+                fail += !scenario(&c, pr_wait_a, pr_wait_r, 3, NSU_RESULT_PHONE) ||
+                        !strstr(nsu_error, "02864888500");
+                const char *pr_ok_a[] = {"Check", "GetInfo", "OpenNet", "GetInfo"};
+                const char *pr_ok_r[] = {yes, router_off, yes, router_on};
+                fail += !scenario(&c, pr_ok_a, pr_ok_r, 4, NSU_RESULT_OK) ||
+                        test_session.selected != 1;
+                const char *pr_already_a[] = {"Check", "GetInfo"};
+                const char *pr_already_r[] = {yes, router_on};
+                fail += !scenario(&c, pr_already_a, pr_already_r, 2, NSU_RESULT_OK) ||
+                        test_session.selected != 1;
+            }
             test_action = NSU_ACTION_DISCONNECT;
             {
-                const char *disc_actions[] = {"Check", "GetInfo", "CloseNet", "Check", "GetInfo"};
-                const char *disc_replies[] = {yes, router_on, yes, yes, router_off};
+                const char *disc_actions[] = {"Check", "GetInfo", "CloseNet", "GetInfo"};
+                const char *disc_replies[] = {yes, router_on, yes, router_off};
                 const char *already_off[] = {yes, router_off};
                 test_close_ip_expected = "100.64.0.9"; /* CloseNet must use portal session IP, not local IP */
-                fail += !scenario(&c, disc_actions, disc_replies, 5, NSU_RESULT_OK);
+                fail += !scenario(&c, disc_actions, disc_replies, 4, NSU_RESULT_OK);
+                /* Slow offline release: confirm with repeated GetInfo only, no extra Check/Login. */
+                const char *disc_slow_a[] = {"Check", "GetInfo", "CloseNet", "GetInfo", "GetInfo"};
+                const char *disc_slow_r[] = {yes, router_on, yes, router_on, router_off};
+                fail += !scenario(&c, disc_slow_a, disc_slow_r, 5, NSU_RESULT_OK);
                 /* Anonymous / no-credential DISCONNECT (empty account & password): never Login, CloseNet Data.IP. */
                 NsuConfig anon_c;
                 memset(&anon_c, 0, sizeof(anon_c));
-                fail += !scenario(&anon_c, disc_actions, disc_replies, 5, NSU_RESULT_OK);
+                fail += !scenario(&anon_c, disc_actions, disc_replies, 4, NSU_RESULT_OK);
                 test_close_ip_expected = NULL;
                 /* Multi-device OIA where OIA[0] is another IP: CloseNet must target Data.IP, not OIA[0]. */
                 const char *multi_on = "{\"Result\":true,\"Data\":{\"IP\":\"100.64.0.9\",\"OIA\":[{\"IP\":\"100.64.0.8\"},{\"IP\":\"100.64.0.9\"}]}}";
-                const char *disc_multi_actions[] = {"Check", "GetInfo", "CloseNet", "Check", "GetInfo"};
-                const char *disc_multi_replies[] = {yes, multi_on, yes, yes, router_off};
+                const char *disc_multi_actions[] = {"Check", "GetInfo", "CloseNet", "GetInfo"};
+                const char *disc_multi_replies[] = {yes, multi_on, yes, router_off};
                 test_close_ip_expected = "100.64.0.9";
-                fail += !scenario(&anon_c, disc_multi_actions, disc_multi_replies, 5, NSU_RESULT_OK);
+                fail += !scenario(&anon_c, disc_multi_actions, disc_multi_replies, 4, NSU_RESULT_OK);
                 test_close_ip_expected = NULL;
                 const char *already_off_actions[] = {"Check", "GetInfo"};
                 fail += !scenario(&c, already_off_actions, already_off, 2, NSU_RESULT_OK);
@@ -1004,7 +1047,7 @@ int nsu_protocol_tests(void) {
                 const char *full_a[] = {"Check", "Login", "GetInfo"};
                 const char *full_r[] = {yes, yes, full_off};
                 if (scenario(&c, full_a, full_r, 3, NSU_RESULT_FAILED) != 1 ||
-                    !strstr(nsu_error, "设备已满员") || strstr(nsu_error, "套餐未唯一匹配")) fail += 1;
+                    !strstr(nsu_error, "在线设备数已达上限") || strstr(nsu_error, "套餐未唯一匹配")) fail += 1;
                 /* Item 20: non-full OIA with ambiguous package reports package-only reason */
                 const char *ambig_info = "{\"Result\":true,\"Data\":{\"IP\":\"100.64.0.9\",\"OIA\":[{\"IP\":\"100.64.0.10\"}],\"MOC\":2,"
                                         "\"KXTC\":[{\"套餐名称\":\"pkg-a\"},{\"套餐名称\":\"pkg-b\"}]}}";

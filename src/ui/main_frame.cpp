@@ -250,10 +250,10 @@ static wxString LocalizeCoreErrorText(const wxString &raw) {
         {"密码不正确", "Incorrect username or password"},
         {"无法登录校园网，请检查网络连接、账号及密码", "Cannot reach campus login. Check network, account and password"},
         {"连接校园网认证服务超时", "Campus login timed out. Check connection and retry"},
-        {"无法连接校园网，请检查网络连接、账号及套餐配置", "Cannot reach campus portal. Check network, account and plan"},
+        {"无法连接，请稍后再试", "Connection failed, please try again later"},
         {"校园网要求扫码验证", "QR verification required. Open http://2.2.2.2/ to finish it"},
         {"套餐未唯一匹配或设备达到上限", "Plan not uniquely matched or device limit reached. Check plan name or online devices on WebCC"},
-        {"设备已满员，在线设备数已达上限", "Device limit reached. Disconnect another device on WebCC first or enable kick-on-full"},
+        {"在线设备数已达上限", "Online device limit reached"},
         {"设备已满员，门户拒绝上线", "Device limit reached and login rejected. Disconnect another device first or enable kick-on-full"},
         {"未找到匹配的套餐", "Saved plan not found for this account. Log in to reload plans and pick a plan"},
         {"套餐未唯一匹配", "Plan not uniquely matched. Select a specific plan from the profile dropdown first"},
@@ -267,7 +267,7 @@ static wxString LocalizeCoreErrorText(const wxString &raw) {
         {"账号配置保存失败", "Failed to save profile. Check data folder permissions"},
         {"配置保存失败", "Failed to save profile. Check data folder permissions"},
         {"登录失败，请检查账号和密码", "Login failed. Check account and password"},
-        {"操作失败，请稍后重试", "Operation failed. Please retry"},
+        {"操作失败，请稍后再试", "Operation failed, please try again later"},
         {"自启动注册未完成", "Autostart registration incomplete. Check system settings and retry"},
         {"卸载未完成", "Autostart removal incomplete. Check status and retry"},
         {"无法移除开机自启配置", "Cannot remove autostart entry. Check file permissions"},
@@ -281,13 +281,10 @@ static wxString LocalizeCoreErrorText(const wxString &raw) {
         {"保存成功", "Saved"},
         {"开机自启设置失败", "Failed to update autostart"},
         {"未找到图形程序，请通过图形客户端开启开机自启", "GUI executable not found. Enable autostart from the GUI"},
-        {"正在准备上线", "Preparing to connect"},
-        {"正在准备下线", "Preparing to disconnect"},
-        {"正在排队处理请求", "Request queued"},
-        {"查询失败，请检查是否处于校园网环境", "Refresh failed. Check campus network connection"},
-        {"等待网络就绪", "Waiting for network"},
-        {"网络已就绪，正在自动登录", "Network ready. Logging in automatically"},
-        {"正在检查校园网连接", "Checking campus network connection"}
+        {"正在上线", "Connecting"},
+        {"正在下线", "Disconnecting"},
+        {"正在处理", "Processing"},
+        {"查询失败", "Query failed"}
     };
     for (size_t i = 0; i < sizeof(kMap) / sizeof(kMap[0]); ++i) {
         if (s.Contains(wxString::FromUTF8(kMap[i].zh))) return wxString::FromUTF8(kMap[i].en);
@@ -1339,11 +1336,11 @@ bool NsuMainFrame::HandleBusyUserAction(int defer_action, int choice_idx) {
         pending_manual_action_ = defer_action;
         pending_manual_choice_ = choice_idx;
         if (defer_action == PMA_ONLINE)
-            ShowCampusNotice(wxString::FromUTF8("正在准备上线"), pal_.accent, 15000);
+            ShowCampusNotice(wxString::FromUTF8("正在上线"), pal_.accent, 15000);
         else if (defer_action == PMA_OFFLINE)
-            ShowCampusNotice(wxString::FromUTF8("正在准备下线"), pal_.accent, 15000);
+            ShowCampusNotice(wxString::FromUTF8("正在下线"), pal_.accent, 15000);
         else
-            ShowCampusNotice(wxString::FromUTF8("正在排队处理请求"), pal_.accent, 15000);
+            ShowCampusNotice(wxString::FromUTF8("正在处理"), pal_.accent, 15000);
         nsu_cancel_inspect();
         UpdateCampusView();
     }
@@ -1381,14 +1378,10 @@ static wxString ExtractDialNumber(const wxString &msg) {
 }
 
 void NsuMainFrame::UpdatePhoneVerifyHint(const wxString &message) {
-    phone_verify_full_tip_ = message;
-    phone_verify_full_tip_.Replace(wxString::FromUTF8("\r"), wxEmptyString);
-    phone_verify_full_tip_.Replace(wxString::FromUTF8("\n\n"), wxString::FromUTF8(" · "));
-    phone_verify_full_tip_.Replace(wxString::FromUTF8("\n"), wxString::FromUTF8(" · "));
     wxString num = ExtractDialNumber(message);
-    phone_verify_hint_ = num.IsEmpty()
-        ? Tr("需要电话验证", "Phone Verification")
-        : Tr("需要电话验证", "Phone Verification") + wxString::FromUTF8(" · ") + num;
+    if (num.IsEmpty()) num = wxString::FromUTF8("028-64888500");
+    num.Replace(wxString::FromUTF8("02864888500"), wxString::FromUTF8("028-64888500"));
+    phone_verify_hint_ = Tr("需要电话验证", "Phone Verification") + wxString::FromUTF8(" · ") + num;
 }
 
 void NsuMainFrame::SetLoginError(const wxString &msg, bool success_tone, const wxString &msg_en) {
@@ -1503,8 +1496,40 @@ void NsuMainFrame::OnSettingsNoticeTimer(wxTimerEvent &evt) {
 }
 void NsuMainFrame::UpdateNetworkView(const NsuLinks &links) {
     visible_links_ = links;
+    NsuAdapter cur{};
+    wxString key;
+    if (nsu_pick_route_adapter(&visible_links_, &cur) && cur.ip[0])
+        key = wxString::Format("%d:%s", cur.index, cur.ip);
+    if (!active_net_key_set_) {
+        active_net_key_ = key;
+        active_net_key_set_ = true;
+    } else if (key != active_net_key_) {
+        active_net_key_ = key;
+        HandleActiveNetworkChanged();
+    }
     UpdateDynamicControls();
     UpdateCampusView();
+}
+
+void NsuMainFrame::HandleActiveNetworkChanged() {
+    /* Route adapter/IP switched (e.g. Campus A Wi-Fi -> Campus B Wi-Fi): drop previous network's cached
+     * online user immediately and inspect who is actually online on the current campus network. */
+    campus_state_.selected = campus_state_.other = -1;
+    campus_state_.name[0] = campus_state_.package[0] = campus_state_.group[0] = '\0';
+    campus_notice_active_ = false;
+    campus_verification_ = false;
+    status_query_blocked_ = false;
+    next_status_check_ = 0;
+    next_campus_probe_ = 0;
+    recheck_pending_ = false;
+    auto_connect_hold_until_ = 0;
+    manual_inspect_ = false;
+    nsu_reset_session();
+    StartCampusProbe();
+    if (busy_ && last_mode_ == OP_INSPECT) nsu_cancel_inspect();
+    RefreshState(false);
+    if (!busy_ && !choosing_ && campus_env_ok_ && !destroying_)
+        BeginOperation(OP_INSPECT);
 }
 
 void NsuMainFrame::UpdateDynamicControls() {
@@ -1580,7 +1605,6 @@ void NsuMainFrame::UpdateCampusView() {
         wxString want = Tr("非校园网环境", "Not on Campus Network");
         if (campus_label_->GetLabel() != want) campus_label_->SetLabel(want);
         campus_label_->SetTextColors(pal_.text, pal_.card);
-        campus_label_->SetToolTip(wxString());
         return;
     }
     if (campus_notice_active_ && !campus_notice_text_.IsEmpty()) {
@@ -1590,7 +1614,6 @@ void NsuMainFrame::UpdateCampusView() {
         wxString disp = FitCampusLabel(notice_txt);
         if (campus_label_->GetLabel() != disp) campus_label_->SetLabel(disp);
         campus_label_->SetTextColors(campus_notice_colour_, pal_.card);
-        campus_label_->SetToolTip(notice_txt);
         return;
     }
     wxFont normal_f = LabelFont(hero_card_, 4, true);
@@ -1598,13 +1621,15 @@ void NsuMainFrame::UpdateCampusView() {
     wxString text;
     int tone = -1;
     if (!state_loaded_) {
-        text = Tr("正在读取状态", "Checking Status");
+        text = Tr("正在检查", "Checking");
     } else if (busy_ && last_mode_ == OP_DISCONNECT) {
         text = Tr("正在下线", "Disconnecting");
     } else if (!campus_env_ok_ && !busy_) {
         text = Tr("非校园网环境", "Not on Campus Network");
     } else if (campus_verification_) {
-        text = phone_verify_hint_.IsEmpty() ? Tr("需要电话验证", "Phone Verification") : phone_verify_hint_;
+        text = phone_verify_hint_.IsEmpty()
+            ? Tr("需要电话验证", "Phone Verification") + wxString::FromUTF8(" · 028-64888500")
+            : phone_verify_hint_;
         tone = 2;
     } else if (busy_ && (last_mode_ == OP_CONNECT || last_mode_ == OP_CONNECT_MANUAL ||
                          last_mode_ == OP_SWITCH_ACCOUNT)) {
@@ -1613,8 +1638,8 @@ void NsuMainFrame::UpdateCampusView() {
         text = Tr("已上线", "Online");
         tone = 0;
     } else if (campus_state_.selected == -1) {
-        text = (busy_ && last_mode_ == OP_INSPECT) ? Tr("正在查询", "Checking")
-                                                   : Tr("状态待确认", "Unknown");
+        text = (busy_ && last_mode_ == OP_INSPECT) ? Tr("正在检查", "Checking")
+                                                   : Tr("待确认", "Unknown");
     } else {
         text = Tr("未上线", "Offline");
     }
@@ -1622,15 +1647,15 @@ void NsuMainFrame::UpdateCampusView() {
     if (campus_label_->GetLabel() != disp) campus_label_->SetLabel(disp);
     wxColour colour = tone == 0 ? pal_.success : (tone == 1 ? pal_.danger : (tone == 2 ? pal_.warning : pal_.text));
     campus_label_->SetTextColors(colour, pal_.card);
-    campus_label_->SetToolTip((campus_verification_ && !phone_verify_full_tip_.IsEmpty()) ? phone_verify_full_tip_
-                                                                                         : wxString());
 }
 
 void NsuMainFrame::RefreshState(bool explain) {
     if (state_loaded_) FillConfigFields(force_config_fill_);
 
     wxString account_text;
-    if (campus_state_.name[0]) {
+    if (!campus_env_ok_) {
+        account_text.Clear();
+    } else if (campus_state_.name[0]) {
         account_text = U(campus_state_.name);
     } else if (!state_loaded_ || (campus_state_.selected == -1 && (busy_ || state_scanning_))) {
         account_text = Tr("正在获取姓名……", "Loading Name");
@@ -1659,7 +1684,7 @@ void NsuMainFrame::RefreshState(bool explain) {
 
 void NsuMainFrame::StartLinksScan() {
     if (links_scanning_ || destroying_) return;
-    next_links_scan_ = nsu_tick_ms() + 15000;
+    next_links_scan_ = nsu_tick_ms() + 5000;
     links_scanning_ = true;
     links_thread_ = std::thread([this]() {
         NsuLinks links;
@@ -1683,8 +1708,10 @@ void NsuMainFrame::StartCampusProbe() {
         next_campus_probe_ = 0; /* 等首次网卡扫描回来后立即探测 */
         if (campus_env_ok_) {
             campus_env_ok_ = false;
-            UpdateDynamicControls();
-            UpdateCampusView();
+            campus_state_.selected = campus_state_.other = -1;
+            campus_state_.name[0] = campus_state_.package[0] = campus_state_.group[0] = '\0';
+            campus_notice_active_ = false;
+            RefreshState(false);
         }
         return;
     }
@@ -1717,12 +1744,14 @@ void NsuMainFrame::OnCampusEnv(wxCommandEvent &evt) {
             if (state_loaded_ && !busy_ && !choosing_)
                 ProcessLinks(visible_links_);
         } else {
-            /* 非校园网：终止待触发的自动选网，仅驻留后台待命 */
+            /* 非校园网：终止待触发的自动选网，仅驻留后台待命，清空旧在线账号/套餐缓存与残留提示 */
             choose_pending_ = false;
+            campus_state_.selected = campus_state_.other = -1;
+            campus_state_.name[0] = campus_state_.package[0] = campus_state_.group[0] = '\0';
+            campus_notice_active_ = false;
             SetStatus(wxString::FromUTF8("未检测到校园网认证环境，程序在后台待命（不执行自动登录）"), -1);
         }
-        UpdateDynamicControls();
-        UpdateCampusView();
+        RefreshState(false);
     }
     if (manual_env_done && !destroying_) {
         /* Manual 刷新 clicked while off campus: probe now re-checked 2.2.2.2 environment. */
@@ -1755,7 +1784,7 @@ void NsuMainFrame::StartStateScan(bool explain) {
 
 void NsuMainFrame::BeginOperation(int mode, const NsuConfig *explicit_cfg, bool force_relogin,
                                   const wxString &save_slot_id) {
-    if (!campus_env_ok_ && (mode == OP_CONNECT || mode == OP_CONNECT_MANUAL ||
+    if (!campus_env_ok_ && (mode == OP_CONNECT || mode == OP_CONNECT_MANUAL || mode == OP_PHONE_RETRY ||
                             mode == OP_DISCONNECT || mode == OP_SWITCH_ACCOUNT))
         return;
     if (busy_ || choosing_ || destroying_) return;
@@ -1766,11 +1795,12 @@ void NsuMainFrame::BeginOperation(int mode, const NsuConfig *explicit_cfg, bool 
     op.kick_on_full = kick_on_full_;
     op.force_relogin = force_relogin || mode == OP_SWITCH_ACCOUNT || mode == OP_CONNECT_MANUAL;
     if (explicit_cfg && (mode == OP_CONNECT || mode == OP_CONNECT_MANUAL ||
-                         mode == OP_CONNECT_MANUAL || mode == OP_SWITCH_ACCOUNT)) {
+                         mode == OP_CONNECT_MANUAL || mode == OP_SWITCH_ACCOUNT || mode == OP_PHONE_RETRY)) {
         op.config = *explicit_cfg;
         op.has_explicit_config = true;
         connecting_account_ = U(explicit_cfg->account);
-    } else if (mode == OP_CONNECT || mode == OP_CONNECT_MANUAL || mode == OP_SWITCH_ACCOUNT) {
+    } else if (mode == OP_CONNECT || mode == OP_CONNECT_MANUAL || mode == OP_SWITCH_ACCOUNT ||
+               mode == OP_PHONE_RETRY) {
         connecting_account_ = U(current_config_.account);
     }
 
@@ -1797,14 +1827,14 @@ void NsuMainFrame::BeginOperation(int mode, const NsuConfig *explicit_cfg, bool 
         operation_wifi_ = 0;
         operation_status_.selected = operation_status_.other = -1;
         if (mode == OP_DISCONNECT) manual_offline_ = true;
-        else if (mode == OP_CONNECT || mode == OP_CONNECT_MANUAL || mode == OP_SWITCH_ACCOUNT)
+        else if (mode == OP_CONNECT || mode == OP_CONNECT_MANUAL || mode == OP_SWITCH_ACCOUNT ||
+                 mode == OP_PHONE_RETRY)
             manual_offline_ = false;
         recheck_pending_ = false;
         if (mode != OP_CHECK_ONLY && !phone_verify_mode_) campus_verification_ = false;
         if (!phone_verify_mode_) {
             phone_verify_hint_.Clear();
-            phone_verify_full_tip_.Clear();
-        }
+            }
     }
     /* Item 1: remember candidate config in memory only; disk save happens only after verified success. */
     manual_save_pending_ = (mode == OP_CONNECT_MANUAL && !save_slot_id.empty());
@@ -1923,6 +1953,7 @@ void NsuMainFrame::LaunchOperation(PendingOp op) {
                 if (op.mode == OP_CHECK_ONLY) action = NSU_ACTION_CHECK_ONLY;
                 else if (op.mode == OP_DISCONNECT) action = NSU_ACTION_DISCONNECT;
                 else if (op.mode == OP_INSPECT) action = NSU_ACTION_INSPECT;
+                else if (op.mode == OP_PHONE_RETRY) action = NSU_ACTION_PHONE_RETRY;
                 else if (op.force_relogin || op.mode == OP_SWITCH_ACCOUNT) action = NSU_ACTION_RELOGIN;
 
                 NsuProgress progress = op.progress ? &NsuMainFrame::ProgressCallback : nullptr;
@@ -1952,7 +1983,7 @@ void NsuMainFrame::LaunchOperation(PendingOp op) {
                     }
                 } else {
                     r.message = U(nsu_error);
-                    if (r.message.IsEmpty()) r.message = wxString::FromUTF8("操作失败，请稍后重试");
+                    if (r.message.IsEmpty()) r.message = wxString::FromUTF8("操作失败，请稍后再试");
                 }
                 nsu_secure_zero(cfg.password, sizeof(cfg.password));
                 nsu_secure_zero(op.config.password, sizeof(op.config.password));
@@ -2023,8 +2054,15 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
     }
     const bool portal_was_shown = portal_btn_ && portal_btn_->IsShown();
 
+    bool stale_net_inspect = false;
+    if (r.mode == OP_INSPECT) {
+        NsuAdapter cur_ad{};
+        if (operation_adapter_.ip[0] && nsu_pick_route_adapter(&visible_links_, &cur_ad) &&
+            cur_ad.ip[0] && strcmp(operation_adapter_.ip, cur_ad.ip) != 0)
+            stale_net_inspect = true;
+    }
     if (r.mode == OP_CONNECT || r.mode == OP_CONNECT_MANUAL || r.mode == OP_SWITCH_ACCOUNT ||
-        r.mode == OP_DISCONNECT || r.mode == OP_INSPECT) {
+        r.mode == OP_PHONE_RETRY || r.mode == OP_DISCONNECT || r.mode == OP_INSPECT) {
         campus_state_.selected = (r.has_state && r.state.selected >= 0) ? r.state.selected : -1;
         campus_state_.other = -1;
         campus_state_.package[0] = '\0';
@@ -2039,9 +2077,15 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
                 snprintf(campus_state_.name, sizeof(campus_state_.name), "%s", r.state.name);
         }
         if (r.has_state && r.result == NSU_RESULT_OK && r.state.selected == 1 && r.state.name[0] && r.state.fresh_login &&
-            (r.mode == OP_CONNECT || r.mode == OP_CONNECT_MANUAL || r.mode == OP_SWITCH_ACCOUNT) &&
+            (r.mode == OP_CONNECT || r.mode == OP_CONNECT_MANUAL || r.mode == OP_SWITCH_ACCOUNT ||
+             r.mode == OP_PHONE_RETRY) &&
             !connecting_account_.IsEmpty()) {
             RememberAccountName(connecting_account_, U(r.state.name));
+        }
+        if (stale_net_inspect) {
+            /* Query finished after network switched: never display old network's A user here. */
+            campus_state_.selected = campus_state_.other = -1;
+            campus_state_.name[0] = campus_state_.package[0] = campus_state_.group[0] = '\0';
         }
         const uint64_t done_now = nsu_tick_ms();
         if (r.mode == OP_DISCONNECT) {
@@ -2055,7 +2099,7 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
             next_status_check_ = done_now + AutoCheckIntervalMs();
         } else if (r.result == NSU_RESULT_PHONE) {
             UpdatePhoneVerifyHint(r.message);
-            /* 电话验证：进入温和的自动重试循环，首次自动尝试留 8 秒给用户拨号 */
+            /* 电话验证：进入温和的自动重试循环，每 10 秒只重试 OpenNet 不重复 Login */
             if (!phone_verify_mode_) {
                 phone_verify_deadline_ = done_now + 600000;
                 phone_verify_cfg_ = current_config_;
@@ -2064,7 +2108,7 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
             phone_verify_mode_ = true;
             campus_verification_ = true;
             status_query_blocked_ = false;
-            next_phone_retry_at_ = done_now + 8000;
+            next_phone_retry_at_ = done_now + 10000;
             next_status_check_ = done_now + 30000;
             manual_offline_ = false;
         } else if (phone_verify_mode_) {
@@ -2079,10 +2123,10 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
                 status_query_blocked_ = false;
                 next_status_check_ = done_now + 3000;
             } else {
-                /* 仍在等待运营商侧验证生效，按 8 秒间隔继续重试上线 */
+                /* 仍在等待运营商侧验证生效，按 10 秒间隔继续重试上线 */
                 campus_verification_ = true;
                 status_query_blocked_ = false;
-                next_phone_retry_at_ = done_now + 8000;
+                next_phone_retry_at_ = done_now + 10000;
                 next_status_check_ = done_now + 30000;
             }
         } else {
@@ -2101,6 +2145,10 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
             campus_state_.selected = 0;
             manual_offline_ = true;
         }
+        if (stale_net_inspect) {
+            status_query_blocked_ = false;
+            next_status_check_ = 0;
+        }
     } else if (r.mode == OP_CONFIG_SAVE && r.result == NSU_RESULT_OK) {
         campus_state_.selected = campus_state_.other = -1;
         campus_state_.name[0] = '\0';
@@ -2113,7 +2161,6 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
 
     if (r.mode == OP_DISCONNECT) {
         phone_verify_hint_.Clear();
-        phone_verify_full_tip_.Clear();
     }
     /* Item 1: persist manual-online credentials only after fresh password verification + online success. */
     if (manual_save_pending_ && r.mode == OP_CONNECT_MANUAL) {
@@ -2206,10 +2253,14 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
         if (r.result == NSU_RESULT_PHONE) {
             UpdatePhoneVerifyHint(r.message);
             ClearCampusNotice();
-            SetStatus(wxString::FromUTF8("请按提示完成电话验证，程序将每 8 秒自动尝试上线"), 1);
+            SetStatus(wxString::FromUTF8("请按提示完成电话验证，程序将每 10 秒自动尝试上线"), 1);
             portal_btn_->Show();
         } else if (r.result != NSU_RESULT_OK) {
             status_query_blocked_ = false;
+            /* Status API unreachable: immediately re-check campus web portal so leaving campus
+             * (e.g. cable pulled with same LAN IP) flips to 非校园网环境 without waiting 10s.
+             * Does not touch next_status_check_ / AutoCheckIntervalMs() / auto_relogin_. */
+            if (campus_env_ok_ && !destroying_) StartCampusProbe();
             SetStatus(wxString::FromUTF8("状态查询失败，点击“刷新”重试"), 1);
             if (was_manual_inspect) {
                 refresh_reset_timer_.Stop();
@@ -2218,7 +2269,7 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
                     refresh_btn_->SetLabel(Tr("刷新", "Refresh"));
                     refresh_btn_->Refresh();
                 }
-                ShowCampusNotice(wxString::FromUTF8("查询失败，请检查是否处于校园网环境"),
+                ShowCampusNotice(wxString::FromUTF8("查询失败"),
                                  pal_.danger, 5000);
             }
         } else if (campus_state_.selected == 1 || campus_state_.selected == 0) {
@@ -2260,7 +2311,7 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
             } else {
                 /* Item 8: show untruncated error summary (ellipsized only to fit width, full in tooltip). */
                 if (!msg.IsEmpty() && summary.IsEmpty()) summary = msg;
-                ShowCampusNotice(summary.IsEmpty() ? wxString::FromUTF8("操作失败，请稍后重试")
+                ShowCampusNotice(summary.IsEmpty() ? wxString::FromUTF8("操作失败，请稍后再试")
                                                   : summary, pal_.danger, 8000);
             }
         }
@@ -2296,13 +2347,13 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
 void NsuMainFrame::OnProgress(NsuProgressEvent &evt) {
     if (evt.stage == NSU_STAGE_WAITING) {
         SetStatus(wxString::FromUTF8("正在等待网络就绪…"), -1);
-        ShowCampusNotice(wxString::FromUTF8("等待网络就绪"), pal_.accent, 20000);
+        ShowCampusNotice(wxString::FromUTF8("正在上线"), pal_.accent, 20000);
     } else if (evt.stage == NSU_STAGE_READY) {
         SetStatus(wxString::FromUTF8("正在登录…"), -1);
-        ShowCampusNotice(wxString::FromUTF8("网络已就绪，正在自动登录……"), pal_.accent, 20000);
+        ShowCampusNotice(wxString::FromUTF8("正在上线"), pal_.accent, 20000);
     } else {
         SetStatus(wxString::FromUTF8("正在检查校园网连接…"), -1);
-        ShowCampusNotice(wxString::FromUTF8("正在检查校园网连接……"), pal_.accent, 20000);
+        ShowCampusNotice(wxString::FromUTF8("正在上线"), pal_.accent, 20000);
     }
 }
 
@@ -2327,9 +2378,13 @@ void NsuMainFrame::OnMonitorTimer(wxTimerEvent &evt) {
         CommitWindowPosition();
     }
     PollExternalVaultChanges();
-    if (destroying_ || busy_ || choosing_) return;
+    if (destroying_) return;
     if (nsu_tick_ms() >= next_links_scan_ && !links_scanning_) StartLinksScan();
-    if (nsu_tick_ms() >= next_campus_probe_) StartCampusProbe();
+    if (busy_ || choosing_) return;
+    /* Already confirmed on campus: periodic OP_INSPECT proves 2.2.2.2 reachability and owns
+     * offline detection at AutoCheckIntervalMs() (>=5s). Avoid a redundant 10s GET / probe.
+     * Off campus we keep probing on schedule to detect re-entering campus promptly. */
+    if (!campus_env_ok_ && nsu_tick_ms() >= next_campus_probe_) StartCampusProbe();
     ProcessLinks(visible_links_);
 }
 
@@ -2338,7 +2393,7 @@ void NsuMainFrame::OnLinksLoaded(NsuLinksEvent &evt) {
     links_scanning_ = false;
     if (destroying_ || !evt.ok) return;
     UpdateNetworkView(evt.links);
-    if (nsu_tick_ms() >= next_campus_probe_) StartCampusProbe();
+    if (!campus_env_ok_ && nsu_tick_ms() >= next_campus_probe_) StartCampusProbe();
 }
 
 void NsuMainFrame::ProcessLinks(const NsuLinks &links_in) {
@@ -2361,7 +2416,7 @@ void NsuMainFrame::ProcessLinks(const NsuLinks &links_in) {
     }
 
     if (phone_verify_mode_) {
-        /* 电话验证期间：不跑 OP_INSPECT 周期刷新和普通自动重连，只按 >=8 秒间隔串行尝试上线 */
+        /* 电话验证期间：不跑 OP_INSPECT 周期刷新和普通自动重连，只按 10 秒间隔串行重试上线（不重发 Login） */
         const uint64_t now = nsu_tick_ms();
         if (now >= phone_verify_deadline_) {
             phone_verify_mode_ = false;
@@ -2373,11 +2428,11 @@ void NsuMainFrame::ProcessLinks(const NsuLinks &links_in) {
             next_status_check_ = now + AutoCheckIntervalMs();
             SetStatus(wxString::FromUTF8("电话验证自动等待已暂停，完成验证后可点击上线继续"), -1);
         } else if (now >= next_phone_retry_at_) {
-            next_phone_retry_at_ = now + 8000;
+            next_phone_retry_at_ = now + 10000;
             if (phone_verify_cfg_valid_ && phone_verify_cfg_.account[0]) {
-                BeginOperation(OP_CONNECT, &phone_verify_cfg_, false);
+                BeginOperation(OP_PHONE_RETRY, &phone_verify_cfg_, false);
             } else if (configured_ && current_config_.account[0]) {
-                BeginOperation(OP_CONNECT, &current_config_, false);
+                BeginOperation(OP_PHONE_RETRY, &current_config_, false);
             } else {
                 phone_verify_mode_ = false;
                 if (phone_verify_cfg_valid_) {

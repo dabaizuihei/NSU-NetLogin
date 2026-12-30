@@ -132,7 +132,8 @@ private:
         OP_AUTOSTART_INSTALL = 103,
         OP_UNINSTALL_KEEP = 201,
         OP_FETCH_PACKAGES = 203,
-        OP_SWITCH_ACCOUNT = 204
+        OP_SWITCH_ACCOUNT = 204,
+        OP_PHONE_RETRY = 205
     };
 
     struct PendingOp {
@@ -341,7 +342,6 @@ private:
     NsuConfig manual_save_cfg_{};
     wxString manual_save_slot_;
     wxString phone_verify_hint_;
-    wxString phone_verify_full_tip_;
     bool status_is_waiting_ = false;
 
     NsuTrayIcon *tray_ = nullptr;
@@ -368,6 +368,9 @@ private:
     NsuConfig pending_config_{};
 
     NsuLinks visible_links_{};
+    wxString active_net_key_;
+    bool active_net_key_set_ = false;
+    void HandleActiveNetworkChanged();
     NsuLinks observed_links_{};
     NsuAdapter selected_adapter_{};
     NsuAdapter operation_adapter_{};
