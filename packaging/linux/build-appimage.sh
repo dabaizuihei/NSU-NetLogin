@@ -38,14 +38,21 @@ exec "$HERE/usr/bin/NSU-NetLogin" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"
 
-TOOL="${APPIMAGETOOL:-/tmp/appimagetool-x86_64.AppImage}"
+MACHINE="$(uname -m)"
+case "$MACHINE" in
+    x86_64) APPIMAGETOOL_ARCH="x86_64" ;;
+    aarch64|arm64) APPIMAGETOOL_ARCH="aarch64" ;;
+    *) echo "Unsupported machine architecture: $MACHINE" >&2; exit 1 ;;
+esac
+
+TOOL="${APPIMAGETOOL:-/tmp/appimagetool-${APPIMAGETOOL_ARCH}.AppImage}"
 if [ ! -x "$TOOL" ]; then
     curl -fsSL --retry 3 -o "$TOOL" \
-        https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+        "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGETOOL_ARCH}.AppImage"
     chmod +x "$TOOL"
 fi
 
 mkdir -p "$(dirname "$OUT_FILE")"
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream "$APPDIR" "$OUT_FILE"
+ARCH="$APPIMAGETOOL_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream "$APPDIR" "$OUT_FILE"
 chmod 0755 "$OUT_FILE"
 echo "Built $OUT_FILE"

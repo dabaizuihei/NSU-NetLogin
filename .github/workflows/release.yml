@@ -19,9 +19,16 @@ jobs:
         include:
           - os: windows-latest
             artifact: windows
+            vc_target: x64
             cli: ./build/nsu.exe
             cmake_args: ""
             package: dist/NSU-NetLogin-v2.0.0-windows-x64-setup.exe
+          - os: windows-11-arm
+            artifact: windows-arm64
+            vc_target: arm64
+            cli: ./build/nsu.exe
+            cmake_args: ""
+            package: dist/NSU-NetLogin-v2.0.0-windows-arm64-setup.exe
           - os: macos-13
             artifact: macos
             cli: ./build/nsu
@@ -32,6 +39,11 @@ jobs:
             cli: ./build/nsu
             cmake_args: ""
             package: dist/NSU-NetLogin-v2.0.0-linux-x86_64.AppImage
+          - os: ubuntu-22.04-arm
+            artifact: linux-arm64
+            cli: ./build/nsu
+            cmake_args: ""
+            package: dist/NSU-NetLogin-v2.0.0-linux-arm64.AppImage
     steps:
       - uses: actions/checkout@v4
 
@@ -58,9 +70,11 @@ jobs:
         shell: powershell
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-          cmd /d /s /c "`"$vcvars`" >nul && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --parallel 4"
+          $req = if ('${{ matrix.vc_target }}' -eq 'arm64') { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
+          $vs = & $vswhere -latest -products * -requires $req -property installationPath
+          $vcvarsall = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $vcarch = if ('${{ matrix.vc_target }}' -eq 'arm64') { 'arm64' } else { 'amd64' }
+          cmd /d /s /c "`"$vcvarsall`" $vcarch >nul && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --parallel 4"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build (macOS, Linux)
@@ -82,21 +96,21 @@ jobs:
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-installer.ps1 `
             -BuildDir build -Version 2.0.0 `
-            -Output dist\NSU-NetLogin-v2.0.0-windows-x64-setup.exe
+            -Output "${{ matrix.package }}"
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          bash packaging/macos/build-dmg.sh build/NSU-NetLogin.app 2.0.0 dist/NSU-NetLogin-v2.0.0-macos-universal.dmg
-          hdiutil verify dist/NSU-NetLogin-v2.0.0-macos-universal.dmg
+          bash packaging/macos/build-dmg.sh build/NSU-NetLogin.app 2.0.0 "${{ matrix.package }}"
+          hdiutil verify "${{ matrix.package }}"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          bash packaging/linux/build-appimage.sh build 2.0.0 dist/NSU-NetLogin-v2.0.0-linux-x86_64.AppImage
-          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/NSU-NetLogin-v2.0.0-linux-x86_64.AppImage cli self-test
+          bash packaging/linux/build-appimage.sh build 2.0.0 "${{ matrix.package }}"
+          APPIMAGE_EXTRACT_AND_RUN=1 "./${{ matrix.package }}" cli self-test
 
       - uses: actions/upload-artifact@v4
         with:
@@ -118,17 +132,16 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum NSU-NetLogin-v2.0.0-windows-x64-setup.exe NSU-NetLogin-v2.0.0-macos-universal.dmg NSU-NetLogin-v2.0.0-linux-x86_64.AppImage > SHA256SUMS.txt
+          sha256sum *.exe *.dmg *.AppImage > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release v2.0.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          FILES="dist/NSU-NetLogin-v2.0.0-windows-x64-setup.exe dist/NSU-NetLogin-v2.0.0-macos-universal.dmg dist/NSU-NetLogin-v2.0.0-linux-x86_64.AppImage dist/SHA256SUMS.txt"
-          NOTES="Cross-platform campus network login client (Windows / macOS / Linux). Cross-platform wxWidgets GUI and pure C CLI. Includes Windows NSIS installer, universal macOS DMG, Linux AppImage, and SHA256SUMS.txt."
+          NOTES="Cross-platform campus network login client. Windows x64/ARM64 installers, macOS universal DMG, Linux x86_64/ARM64 AppImages, and SHA256SUMS.txt."
           if gh release view v2.0.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v2.0.0 $FILES --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload v2.0.0 dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create v2.0.0 $FILES --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "NSU-NetLogin v2.0.0" --notes "$NOTES"
+            gh release create v2.0.0 dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "NSU-NetLogin v2.0.0" --notes "$NOTES"
           fi

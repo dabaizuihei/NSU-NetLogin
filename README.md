@@ -1,10 +1,6 @@
 # NSU-NetLogin · 成都东软学院校园网自动登录工具
 
-针对成都东软学院 WebCC 校园网（认证接口 `http://2.2.2.2/Auth.ashx`）的跨平台自动登录工具。支持 **Windows / macOS / Linux**，提供原生图形界面和命令行工具（CLI）两种使用方式，支持多账号保存与切换、套餐自动获取、校园网环境检测、掉线自动重连、满员设备踢下线与电话验证等待。
-
-仓库：[dabaizuihei/NSU-NetLogin](https://github.com/dabaizuihei/NSU-NetLogin)，当前版本 **v2.0.0**。
-
-<br />
+针对成都东软学院 WebCC 校园网（认证接口 `http://2.2.2.2/Auth.ashx`）的跨平台自动登录工具。提供原生图形界面和命令行工具（CLI）两种使用方式，支持多账号保存与切换、套餐自动获取、校园网环境检测、掉线自动重连、满员设备踢下线与电话验证等待。
 
 ## 免责声明
 
@@ -18,7 +14,7 @@
 
 从 [Releases](https://github.com/dabaizuihei/NSU-NetLogin/releases) 获取对应平台的安装包，按平台安装并启动：
 
-- **Windows**：运行 `NSU-NetLogin-v2.0.0-windows-x64-setup.exe`（按当前用户安装，无需管理员权限），开始菜单和桌面会创建快捷方式；程序目录同时包含图形界面程序 `NSU-NetLogin.exe` 和命令行工具 `nsu.exe`。
+- **Windows**：x64 设备运行 `NSU-NetLogin-v2.0.0-windows-x64-setup.exe`，ARM64 设备运行 `NSU-NetLogin-v2.0.0-windows-arm64-setup.exe`（按当前用户安装，无需管理员权限），开始菜单和桌面会创建快捷方式；程序目录同时包含图形界面程序 `NSU-NetLogin.exe` 和命令行工具 `nsu.exe`。
 - **macOS**：打开 DMG，将 `NSU-NetLogin.app` 拖入「应用程序」。未使用开发者证书签名，首次打开如被系统拦截，请在「系统设置 → 隐私与安全性」中允许，或执行：
   ```bash
   xattr -dr com.apple.quarantine /Applications/NSU-NetLogin.app
@@ -27,6 +23,7 @@
   ```bash
   chmod +x NSU-NetLogin-v2.0.0-linux-x86_64.AppImage
   ./NSU-NetLogin-v2.0.0-linux-x86_64.AppImage
+  # ARM64 设备改用 NSU-NetLogin-v2.0.0-linux-arm64.AppImage
   ```
   AppImage 内的命令行通过 `cli` 子命令调用，例如 `./NSU-NetLogin-v2.0.0-linux-x86_64.AppImage cli self-test`。
 
@@ -110,21 +107,21 @@ nsu logout
 
 ## 配置说明
 
-| 配置项 | 说明 | 默认值 / 备注 |
-| --- | --- | --- |
-| `account` | 校园网账号（学号或上网账号） | 必填 |
-| `password` | 校园网密码 | 首次或换账号必填；同账号留空保留原密码 |
-| `provider` | 运营商过滤关键字（可选） | 默认留空，不再硬编码「移动」；仅在无完整套餐名时用于筛选 |
-| `package` | 完整套餐名 | 推荐由登录后套餐列表选择；留空时自动选择唯一套餐 |
-| `NSU_THEME` | 环境变量，预设界面外观模式 | 可选 `light`（浅色）、`dark`（深色）、`auto`（跟随系统，默认） |
+| 配置项         | 说明             | 默认值 / 备注                                  |
+| ----------- | -------------- | ----------------------------------------- |
+| `account`   | 校园网账号（学号或上网账号） | 必填                                        |
+| `password`  | 校园网密码          | 首次或换账号必填；同账号留空保留原密码                       |
+| `provider`  | 运营商过滤关键字（可选）   | 默认留空，不再硬编码「移动」；仅在无完整套餐名时用于筛选              |
+| `package`   | 完整套餐名          | 推荐由登录后套餐列表选择；留空时自动选择唯一套餐                  |
+| `NSU_THEME` | 环境变量，预设界面外观模式  | 可选 `light`（浅色）、`dark`（深色）、`auto`（跟随系统，默认） |
 
 各平台数据与自启动位置如下：
 
-| 平台 | 配置与日志目录 | 配置加密 | 开机自启位置 |
-| --- | --- | --- | --- |
-| Windows | `%LOCALAPPDATA%\CampusNetworkLogin` | Windows DPAPI（当前用户） | 任务计划程序 `NSU-net-autologin-<SID>` |
-| macOS | `~/Library/Application Support/CampusNetworkLogin` | `NSUC2` 封装：本机密钥派生 + ChaCha20-Poly1305 | `~/Library/LaunchAgents/com.nsu.netlogin.plist` |
-| Linux | `${XDG_DATA_HOME:-~/.local/share}/CampusNetworkLogin` | `NSUC2` 封装：本机密钥派生 + ChaCha20-Poly1305 | `$XDG_CONFIG_HOME/autostart/nsu-netlogin.desktop` |
+| 平台      | 配置与日志目录                                               | 配置加密                                  | 开机自启位置                                            |
+| ------- | ----------------------------------------------------- | ------------------------------------- | ------------------------------------------------- |
+| Windows | `%LOCALAPPDATA%\CampusNetworkLogin`                   | Windows DPAPI（当前用户）                   | 任务计划程序 `NSU-net-autologin-<SID>`                  |
+| macOS   | `~/Library/Application Support/CampusNetworkLogin`    | `NSUC2` 封装：本机密钥派生 + ChaCha20-Poly1305 | `~/Library/LaunchAgents/com.nsu.netlogin.plist`   |
+| Linux   | `${XDG_DATA_HOME:-~/.local/share}/CampusNetworkLogin` | `NSUC2` 封装：本机密钥派生 + ChaCha20-Poly1305 | `$XDG_CONFIG_HOME/autostart/nsu-netlogin.desktop` |
 
 - 当前激活账号写入 `config.native`；多账号槽位文件为 `acct_<槽位ID>.native`，索引与缓存姓名存于 `accounts_index.ini`，GUI 与 CLI 共享。
 - 界面偏好保存在 `ui_prefs.ini`（开机启动、静默启动、自动上线、满员踢下线、掉线自动登录与检测秒数、外观、语言、窗口位置等，修改后立即持久化）。
@@ -136,20 +133,20 @@ nsu logout
 
 ## 常见问题
 
-| 现象 | 原因与处理 |
-| --- | --- |
-| 开启了 Clash 代理后无法正常访问 `2.2.2.2` | **程序自身的登录、下线与状态查询请求不会走任何代理**（裸 TCP socket 直连 `2.2.2.2:80` 并绑定物理网卡 IP/接口，不读 `HTTP_PROXY` 等变量）。此前浏览器打不开 `2.2.2.2` 是因为系统浏览器本身受 Clash 系统代理影响；现在点击「直连验证网页」会自动以 `--no-proxy-server` 和独立配置目录启动 Chrome/Edge 绕过系统代理。若机器上只有其他浏览器，或 Clash **TUN（增强）模式**仍在 IP 层劫持 `2.2.2.2` 的路由，请在 Clash 规则顶部添加直连规则 `IP-CIDR,2.2.2.2/32,DIRECT,no-resolve`（或在系统代理绕过列表加入 `2.2.2.2`）。 |
-| 提示需要电话验证 | 运营商/学校侧要求二次验证。点击「打开 WebCC」按网页提示完成拨号或验证码验证，建议勾选「设为常用设备」。验证期间客户端会自动以 8 秒间隔温和重试上线（最长 10 分钟），期间不并发发送状态刷新请求；CLI 对应参数为 `nsu login --wait-phone`。 |
-| 提示存在多个可匹配套餐 | 当前账号下有多个套餐。界面中先点「登录」拉取套餐列表，再从下拉框选中目标套餐后点「保存」；CLI 中用 `nsu plans` 查看完整套餐名后用 `--package` 指定。 |
-| 上线/下线按钮呈灰色无法点击 | 非校园网环境下上线/下线会被禁用并只显示「非校园网环境」；此外未配置账号、正在执行网络请求或等待电话验证时按钮也会暂时不可用。「刷新」按钮始终可点击。 |
-| Windows SmartScreen / 杀毒软件提示，或 macOS 提示未知开发者 | 安装包未购买商业代码签名证书，属预期提示。Windows 可点「仍要运行」；macOS 按上文「安装与启动」处理隔离属性。 |
-| 状态查询失败后不再自动刷新 | 为避免频繁触发接口，状态查询失败后自动查询会暂停一段时间。点击「刷新」按钮或插拔网卡可立即重新查询。 |
+| 现象                                           | 原因与处理                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 开启了 Clash 代理后无法正常访问 `2.2.2.2`                | **程序自身的登录、下线与状态查询请求不会走任何代理**（裸 TCP socket 直连 `2.2.2.2:80` 并绑定物理网卡 IP/接口，不读 `HTTP_PROXY` 等变量）。此前浏览器打不开 `2.2.2.2` 是因为系统浏览器本身受 Clash 系统代理影响；现在点击「直连验证网页」会自动以 `--no-proxy-server` 和独立配置目录启动 Chrome/Edge 绕过系统代理。若机器上只有其他浏览器，或 Clash **TUN（增强）模式**仍在 IP 层劫持 `2.2.2.2` 的路由，请在 Clash 规则顶部添加直连规则 `IP-CIDR,2.2.2.2/32,DIRECT,no-resolve`（或在系统代理绕过列表加入 `2.2.2.2`）。 |
+| 提示需要电话验证                                     | 运营商/学校侧要求二次验证。点击「打开 WebCC」按网页提示完成拨号或验证码验证，建议勾选「设为常用设备」。验证期间客户端会自动以 8 秒间隔温和重试上线（最长 10 分钟），期间不并发发送状态刷新请求；CLI 对应参数为 `nsu login --wait-phone`。                                                                                                                                                                                                              |
+| 提示存在多个可匹配套餐                                  | 当前账号下有多个套餐。界面中先点「登录」拉取套餐列表，再从下拉框选中目标套餐后点「保存」；CLI 中用 `nsu plans` 查看完整套餐名后用 `--package` 指定。                                                                                                                                                                                                                                                               |
+| 上线/下线按钮呈灰色无法点击                               | 非校园网环境下上线/下线会被禁用并只显示「非校园网环境」；此外未配置账号、正在执行网络请求或等待电话验证时按钮也会暂时不可用。「刷新」按钮始终可点击。                                                                                                                                                                                                                                                                             |
+| Windows SmartScreen / 杀毒软件提示，或 macOS 提示未知开发者 | 安装包未购买商业代码签名证书，属预期提示。Windows 可点「仍要运行」；macOS 按上文「安装与启动」处理隔离属性。                                                                                                                                                                                                                                                                                           |
+| 状态查询失败后不再自动刷新                                | 为避免频繁触发接口，状态查询失败后自动查询会暂停一段时间。点击「刷新」按钮或插拔网卡可立即重新查询。                                                                                                                                                                                                                                                                                                      |
 
 <br />
 
 ## 持续集成与发布
 
-- `.github/workflows/release.yml`：推送 `main` 分支或手动触发 `workflow_dispatch` 时，在 Windows / macOS / Linux 三端构建并运行 CTest，生成安装包与 `SHA256SUMS.txt`，并发布/更新 GitHub Release `v2.0.0`。
+- `.github/workflows/release.yml`：推送 `main` 分支或手动触发 `workflow_dispatch` 时，在 Windows（x64 / ARM64）、macOS（通用包）与 Linux（x86_64 / ARM64）五个目标上构建并运行 CTest，生成安装包与 `SHA256SUMS.txt`，并发布/更新 GitHub Release `v2.0.0`。
 
 <br />
 
