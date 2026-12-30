@@ -1,12 +1,16 @@
 #include "core.h"
 #include <ctype.h>
+#include <stdint.h>
 
 #ifdef _WIN32
 #include <direct.h>
+#include <process.h>
 #include <shlobj.h>
 #include <sys/stat.h>
 #else
 #include <sys/time.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #endif
 
 char nsu_error[NSU_ERROR_CAP];
@@ -210,20 +214,38 @@ int nsu_read_file(const char *path, void *buf, size_t cap, size_t *out_len) {
 }
 
 int nsu_write_file_atomic(const char *path, const void *data, size_t len) {
-    char tmp[1200];
+    char tmp[1280];
     FILE *f;
     int ok = 0;
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+    static volatile unsigned g_atomic_seq = 0;
+    unsigned seq;
+#ifdef _WIN32
+    unsigned long pid = (unsigned long)_getpid();
+    InterlockedIncrement((volatile LONG *)&g_atomic_seq);
+    seq = (unsigned)g_atomic_seq;
+#else
+    unsigned long pid = (unsigned long)getpid();
+    seq = __atomic_add_fetch(&g_atomic_seq, 1u, __ATOMIC_RELAXED);
+#endif
+    if (!path || !path[0])
+        return 0;
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%lu.%u", path, pid, seq) >= (int)sizeof(tmp))
         return 0;
     f = fopen(tmp, "wb");
     if (!f)
         return 0;
-    if (fwrite(data, 1, len, f) == len && fflush(f) == 0) {
+#ifndef _WIN32
+    /* Encrypted account files must be owner-only (0600) regardless of umask. */
+    fchmod(fileno(f), 0600);
+#endif
+    if (len > 0 && fwrite(data, 1, len, f) == len && fflush(f) == 0) {
 #ifdef _WIN32
         ok = _commit(_fileno(f)) == 0;
 #else
         ok = fsync(fileno(f)) == 0;
 #endif
+    } else if (len == 0 && fflush(f) == 0) {
+        ok = 1;
     }
     fclose(f);
     if (ok) {
@@ -253,6 +275,113 @@ void nsu_set_data_dir(const char *dir) {
     }
 }
 
+
+static int util_path_is_dir(const char *path) {
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+int nsu_migrate_data_dir(const char *old_dir, const char *new_dir) {
+    if (!old_dir || !old_dir[0] || !new_dir || !new_dir[0]) return 0;
+    /* Never overwrite or merge into an already-existing NSU-NetLogin data directory. */
+    if (util_path_is_dir(new_dir)) return 1;
+    if (!util_path_is_dir(old_dir)) return 0;
+    if (!nsu_mkdir_p(new_dir)) return 0;
+#ifndef _WIN32
+    chmod(new_dir, 0700);
+#endif
+
+    int copied = 1;
+#ifdef _WIN32
+    char pat[1280];
+    if (snprintf(pat, sizeof(pat), "%s\\*", old_dir) >= (int)sizeof(pat)) return 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        char src[1300], dst[1300];
+        if (snprintf(src, sizeof(src), "%s\\%s", old_dir, fd.cFileName) >= (int)sizeof(src) ||
+            snprintf(dst, sizeof(dst), "%s\\%s", new_dir, fd.cFileName) >= (int)sizeof(dst)) continue;
+        if (strstr(fd.cFileName, ".tmp.")) continue;
+        HANDLE hf = CreateFileA(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) continue;
+        DWORD sz = GetFileSize(hf, NULL);
+        if (sz == INVALID_FILE_SIZE || sz > 8u * 1024u * 1024u) { CloseHandle(hf); continue; }
+        unsigned char *buf = (unsigned char *)malloc(sz ? (size_t)sz : 1);
+        DWORD rd = 0;
+        int ok = 0;
+        if (buf) {
+            if (ReadFile(hf, buf, sz, &rd, NULL) && rd == sz) ok = nsu_write_file_atomic(dst, buf, rd);
+            free(buf);
+        }
+        CloseHandle(hf);
+        if (!ok) copied = 0;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(old_dir);
+    if (!d) return 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (strstr(ent->d_name, ".tmp.")) continue;
+        char src[1300], dst[1300];
+        if (snprintf(src, sizeof(src), "%s/%s", old_dir, ent->d_name) >= (int)sizeof(src) ||
+            snprintf(dst, sizeof(dst), "%s/%s", new_dir, ent->d_name) >= (int)sizeof(dst)) continue;
+        struct stat st;
+        if (stat(src, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 8 * 1024 * 1024) continue;
+        size_t want = (size_t)st.st_size;
+        unsigned char *buf = (unsigned char *)malloc(want ? want : 1);
+        size_t got = 0;
+        int ok = 0;
+        if (buf) {
+            FILE *fp = fopen(src, "rb");
+            if (fp) {
+                got = fread(buf, 1, want, fp);
+                fclose(fp);
+                if (got == want) ok = nsu_write_file_atomic(dst, buf, want);
+            }
+            free(buf);
+        }
+        if (!ok) copied = 0;
+    }
+    closedir(d);
+#endif
+    return copied;
+}
+
+static void migrate_legacy_default_dir(const char *new_dir) {
+    char old_dir[1200];
+    const char *base;
+#ifdef _WIN32
+    base = getenv("LOCALAPPDATA");
+    if (!base || !*base) base = getenv("APPDATA");
+    if (!base || !*base) base = getenv("USERPROFILE");
+    if (!base || !*base) base = ".";
+    snprintf(old_dir, sizeof(old_dir), "%s\\CampusNetworkLogin", base);
+#elif defined(__APPLE__)
+    base = getenv("HOME");
+    snprintf(old_dir, sizeof(old_dir), "%s/Library/Application Support/CampusNetworkLogin",
+             base && *base ? base : ".");
+#else
+    base = getenv("XDG_DATA_HOME");
+    if (base && *base)
+        snprintf(old_dir, sizeof(old_dir), "%s/CampusNetworkLogin", base);
+    else {
+        base = getenv("HOME");
+        snprintf(old_dir, sizeof(old_dir), "%s/.local/share/CampusNetworkLogin",
+                 base && *base ? base : ".");
+    }
+#endif
+    (void)nsu_migrate_data_dir(old_dir, new_dir);
+}
+
 const char *nsu_data_dir(void) {
     const char *env;
     if (g_data_dir_override)
@@ -273,12 +402,12 @@ const char *nsu_data_dir(void) {
             base = getenv("USERPROFILE");
         if (!base || !*base)
             base = ".";
-        snprintf(g_data_dir, sizeof(g_data_dir), "%s\\CampusNetworkLogin", base);
+        snprintf(g_data_dir, sizeof(g_data_dir), "%s\\NSU-NetLogin", base);
     }
 #elif defined(__APPLE__)
     {
         const char *home = getenv("HOME");
-        snprintf(g_data_dir, sizeof(g_data_dir), "%s/Library/Application Support/CampusNetworkLogin",
+        snprintf(g_data_dir, sizeof(g_data_dir), "%s/Library/Application Support/NSU-NetLogin",
                  home && *home ? home : ".");
     }
 #else
@@ -286,12 +415,13 @@ const char *nsu_data_dir(void) {
         const char *xdg = getenv("XDG_DATA_HOME");
         const char *home = getenv("HOME");
         if (xdg && *xdg)
-            snprintf(g_data_dir, sizeof(g_data_dir), "%s/CampusNetworkLogin", xdg);
+            snprintf(g_data_dir, sizeof(g_data_dir), "%s/NSU-NetLogin", xdg);
         else
-            snprintf(g_data_dir, sizeof(g_data_dir), "%s/.local/share/CampusNetworkLogin",
+            snprintf(g_data_dir, sizeof(g_data_dir), "%s/.local/share/NSU-NetLogin",
                      home && *home ? home : ".");
     }
 #endif
+    migrate_legacy_default_dir(g_data_dir);
     return g_data_dir;
 }
 
@@ -301,6 +431,8 @@ void nsu_data_path(const char *name, char *out, size_t cap) {
 #ifdef _WIN32
     snprintf(out, cap, "%s\\%s", dir, name);
 #else
+    /* Restrict our data directory to the owner (holds encrypted passwords and account index). */
+    chmod(dir, 0700);
     snprintf(out, cap, "%s/%s", dir, name);
 #endif
 }
@@ -321,7 +453,7 @@ void nsu_log_write(const char *message) {
 #else
     localtime_r(&now, &tmv);
 #endif
-    nsu_data_path("CampusLogin.log", path, sizeof(path));
+    nsu_data_path("NSU-NetLogin.log", path, sizeof(path));
     f = fopen(path, "rb");
     if (f) {
         fseek(f, 0, SEEK_END);

@@ -46,6 +46,8 @@ int nsu_utf8_decode(const char *s, size_t *used, unsigned *cp);
 int nsu_utf8_encode(unsigned cp, char *out, size_t cap);
 char *nsu_trim(char *s);
 int nsu_mkdir_p(const char *path);
+/* One-time copy of regular files from legacy data dir to a brand-new NSU-NetLogin data dir. */
+int nsu_migrate_data_dir(const char *old_dir, const char *new_dir);
 int nsu_file_exists(const char *path);
 int nsu_read_file(const char *path, void *buf, size_t cap, size_t *out_len);
 int nsu_write_file_atomic(const char *path, const void *data, size_t len);

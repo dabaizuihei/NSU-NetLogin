@@ -1,6 +1,8 @@
 #include "widgets.h"
 #include "macos_style.h"
 #include <algorithm>
+#include <cmath>
+#include <wx/graphics.h>
 
 wxDEFINE_EVENT(EVT_NSU_SWITCH, wxCommandEvent);
 wxDEFINE_EVENT(EVT_NSU_SEGMENT, wxCommandEvent);
@@ -189,29 +191,45 @@ void SwitchCtrl::SetValue(bool on) {
 
 void SwitchCtrl::OnPaint(wxPaintEvent &) {
     wxPaintDC dc(this);
-    wxSize sz = GetClientSize();
-    int m = FromDIP(2);
-    int w = sz.x - 2 * m;
-    int h = sz.y - 2 * m;
-    wxColour track = IsEnabled() ? (value_ ? pal_.accent : pal_.switch_off)
-                                : wxColour(pal_.border);
-    dc.SetPen(wxPen(track));
-    dc.SetBrush(wxBrush(track));
-    dc.DrawRoundedRectangle(m, m, w, h, h / 2);
+    dc.SetBackground(wxBrush(GetParent() ? GetParent()->GetBackgroundColour() : pal_.card));
+    dc.Clear();
+    const int cw = GetClientSize().x;
+    const int ch = GetClientSize().y;
+    const int tw_dip = FromDIP(44);
+    const int th_dip = FromDIP(22);
+    const int left_dip = (cw - tw_dip) / 2;
+    const int top_dip = (ch - th_dip) / 2;
+    const double tx = static_cast<double>(left_dip);
+    const double ty = static_cast<double>(top_dip);
+    const double tw = static_cast<double>(tw_dip);
+    const double th = static_cast<double>(th_dip);
+    const double inset = static_cast<double>(FromDIP(3));
+    const double kd = th - 2.0 * inset;
+    const double kr = kd * 0.5;
+    const wxColour track = IsEnabled() ? (value_ ? pal_.accent : pal_.switch_off)
+                                       : pal_.border;
 
-    int knob_d = h - FromDIP(6);
-    int x_on = m + w - knob_d - FromDIP(3);
-    int x_off = m + FromDIP(3);
-    int kx = (value_ ? x_on : x_off) + knob_d / 2;
-    dc.SetPen(wxPen(pal_.knob));
-    dc.SetBrush(wxBrush(pal_.knob));
-    dc.DrawCircle(kx, m + h / 2, knob_d / 2);
+    wxGraphicsContext *gc = wxGraphicsContext::Create(dc);
+    if (!gc) return;
+
+    /* 悬停外框：四边等宽 2 DIP、与轨道严格同心，实心填充垫底避免描边相位偏移 */
     if (hover_ && IsEnabled()) {
-        dc.SetPen(wxPen(value_ ? pal_.accent_hover : pal_.muted, FromDIP(1)));
-        dc.SetBrush(*wxTRANSPARENT_BRUSH);
-        dc.DrawRoundedRectangle(m - FromDIP(2), m - FromDIP(2), w + FromDIP(4), h + FromDIP(4),
-                                (h + FromDIP(4)) / 2);
+        const double d = static_cast<double>(FromDIP(2));
+        gc->SetPen(*wxTRANSPARENT_PEN);
+        gc->SetBrush(wxBrush(wxColour(value_ ? pal_.accent_hover : pal_.muted)));
+        gc->DrawRoundedRectangle(tx - d, ty - d, tw + 2.0 * d, th + 2.0 * d, (th + 2.0 * d) * 0.5);
     }
+
+    gc->SetPen(*wxTRANSPARENT_PEN);
+    gc->SetBrush(wxBrush(track));
+    gc->DrawRoundedRectangle(tx, ty, tw, th, th * 0.5);
+
+    const double kx = value_ ? (tx + tw - inset - kr) : (tx + inset + kr);
+    gc->SetPen(*wxTRANSPARENT_PEN);
+    gc->SetBrush(wxBrush(pal_.knob));
+    gc->DrawEllipse(kx - kr, ty + th * 0.5 - kr, kd, kd);
+
+    delete gc;
 }
 
 void SwitchCtrl::OnClick(wxMouseEvent &evt) {
@@ -272,6 +290,15 @@ void SegmentedCtrl::SetSelection(int sel) {
     selection_ = sel;
     Refresh();
 }
+
+void SegmentedCtrl::SetItems(const wxArrayString &items) {
+    items_ = items;
+    if (items_.IsEmpty()) selection_ = 0;
+    else if (selection_ >= static_cast<int>(items_.size())) selection_ = static_cast<int>(items_.size()) - 1;
+    InvalidateBestSize();
+    Refresh();
+}
+
 
 void SegmentedCtrl::OnPaint(wxPaintEvent &) {
     wxPaintDC dc(this);
@@ -369,7 +396,7 @@ void ModernButton::OnPaint(wxPaintEvent &) {
     if (kind_ == Primary) {
         bg = !enabled ? (pal_.dark ? wxColour(40, 60, 88) : wxColour(191, 219, 254))
                      : (pressed_ ? pal_.accent_hover : (hover_ ? pal_.accent_hover : pal_.accent));
-        fg = pal_.accent_text;
+        fg = enabled ? pal_.accent_text : pal_.faint;
         border = bg;
     } else if (kind_ == Secondary) {
         bg = !enabled ? pal_.card : (hover_ ? pal_.card_alt : pal_.card);
@@ -386,6 +413,7 @@ void ModernButton::OnPaint(wxPaintEvent &) {
     dc.SetBrush(wxBrush(bg));
     dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, FromDIP(9));
     dc.SetFont(BoldFont(this));
+    if (has_text_override_ && enabled) fg = text_color_override_;
     dc.SetTextForeground(fg);
     dc.DrawLabel(GetLabel(), wxRect(0, 0, sz.x, sz.y), wxALIGN_CENTER);
 }
@@ -393,6 +421,7 @@ void ModernButton::OnPaint(wxPaintEvent &) {
 void ModernButton::OnLeftDown(wxMouseEvent &evt) {
     (void)evt;
     if (!IsEnabled()) return;
+    hover_ = true;
     pressed_ = true;
     CaptureMouse();
     Refresh();
@@ -400,7 +429,8 @@ void ModernButton::OnLeftDown(wxMouseEvent &evt) {
 
 void ModernButton::OnLeftUp(wxMouseEvent &evt) {
     if (HasCapture()) ReleaseMouse();
-    bool fire = pressed_ && hover_ && IsEnabled();
+    bool inside = GetClientRect().Contains(evt.GetPosition());
+    bool fire = pressed_ && inside && IsEnabled();
     pressed_ = false;
     Refresh();
     if (fire) {
@@ -483,14 +513,68 @@ void AdapterCard::OnPaint(wxPaintEvent &) {
     dc.DrawRoundedRectangle(1, 1, sz.x - 2, sz.y - 2, FromDIP(10));
 
     int pad = FromDIP(12);
-    /* Badge square */
+    /* Icon square (no text) */
     int bs = FromDIP(32);
     dc.SetPen(*wxTRANSPARENT_PEN);
-    dc.SetBrush(wxBrush(pal_.accent_soft));
+    dc.SetBrush(wxBrush(selected_ && enabled_ ? pal_.accent : pal_.accent_soft));
     dc.DrawRoundedRectangle(pad, pad, bs, bs, FromDIP(8));
-    dc.SetFont(BoldFont(this, -1));
-    dc.SetTextForeground(pal_.accent);
-    dc.DrawLabel(badge_, wxRect(pad, pad, bs, bs), wxALIGN_CENTER);
+
+    const wxColour icon_col = !enabled_ ? pal_.faint : (selected_ ? pal_.accent_text : pal_.accent);
+    wxGraphicsContext *gc = wxGraphicsContext::Create(dc);
+    if (gc) {
+        const double u = static_cast<double>(bs) / 32.0;
+        const double cx = pad + bs * 0.5;
+        const double cy = pad + bs * 0.5;
+        const double pi = 3.14159265358979323846;
+        wxPen ipen(icon_col, std::max(1, FromDIP(2)));
+        ipen.SetCap(wxCAP_ROUND);
+        ipen.SetJoin(wxJOIN_ROUND);
+        gc->SetPen(ipen);
+        gc->SetBrush(*wxTRANSPARENT_BRUSH);
+
+        if (badge_ == "WiFi") {
+            /* Wi-Fi signal arcs + dot */
+            const double dot_y = cy + 8.0 * u;
+            const double radii[2] = {7.5 * u, 12.8 * u};
+            for (double r : radii) {
+                wxGraphicsPath arc = gc->CreatePath();
+                for (int i = 0; i <= 28; ++i) {
+                    double deg = -140.0 + (100.0 * i / 28.0);
+                    double rad = deg * pi / 180.0;
+                    double px = cx + r * std::cos(rad);
+                    double py = dot_y + r * std::sin(rad);
+                    if (i == 0) arc.MoveToPoint(px, py);
+                    else arc.AddLineToPoint(px, py);
+                }
+                gc->StrokePath(arc);
+            }
+            double dr = 2.2 * u;
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            gc->SetBrush(wxBrush(icon_col));
+            gc->DrawEllipse(cx - dr, dot_y - dr, 2 * dr, 2 * dr);
+        } else {
+            /* Wired Ethernet RJ45 connector outline + contact pins + cable */
+            wxGraphicsPath body = gc->CreatePath();
+            const double pts[9][2] = {
+                {-6.5, -11.0}, {6.5, -11.0}, {6.5, 2.5}, {4.2, 4.5}, {4.2, 7.5},
+                {-4.2, 7.5}, {-4.2, 4.5}, {-6.5, 2.5}, {-6.5, -11.0}
+            };
+            body.MoveToPoint(cx + pts[0][0] * u, cy + pts[0][1] * u);
+            for (int i = 1; i < 9; ++i)
+                body.AddLineToPoint(cx + pts[i][0] * u, cy + pts[i][1] * u);
+            gc->StrokePath(body);
+
+            wxPen pin_pen(icon_col, std::max(1, FromDIP(1.4)));
+            pin_pen.SetCap(wxCAP_ROUND);
+            gc->SetPen(pin_pen);
+            const double pin_x[4] = {-4.2, -1.4, 1.4, 4.2};
+            for (double px_off : pin_x)
+                gc->StrokeLine(cx + px_off * u, cy - 11.0 * u, cx + px_off * u, cy - 5.5 * u);
+            gc->SetPen(ipen);
+            gc->StrokeLine(cx, cy + 7.5 * u, cx, cy + 12.0 * u);
+        }
+        delete gc;
+    }
 
     /* Title */
     dc.SetFont(BoldFont(this, 1));
@@ -539,23 +623,27 @@ void AdapterCard::OnLeave(wxMouseEvent &evt) {
 InputBox::InputBox(wxWindow *parent, wxWindowID id, const wxString &hint, long text_style)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE) {
     SetBackgroundStyle(wxBG_STYLE_PAINT);
+    SetCanFocus(false);
     edit_ = new wxTextCtrl(this, id, wxEmptyString, wxDefaultPosition, wxDefaultSize,
                            wxBORDER_NONE | wxTE_PROCESS_ENTER | text_style);
+    edit_->SetCanFocus(true);
     edit_->SetHint(hint);
     edit_->SetMaxLength(255);
     edit_->SetFont(GetFont());
     auto *s = new wxBoxSizer(wxHORIZONTAL);
-    s->Add(edit_, 1, wxEXPAND | wxALL, FromDIP(5));
+    s->Add(edit_, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP(12));
     SetSizer(s);
-    SetMinSize(FromDIP(wxSize(-1, 36)));
+    SetMinSize(FromDIP(wxSize(-1, 38)));
     Bind(wxEVT_PAINT, &InputBox::OnPaint, this);
+    Bind(wxEVT_SET_FOCUS, [this](wxFocusEvent &e) { edit_->SetFocus(); e.Skip(); });
+    Bind(wxEVT_LEFT_UP, [this](wxMouseEvent &e) { edit_->SetFocus(); e.Skip(); });
     edit_->Bind(wxEVT_SET_FOCUS, [this](wxFocusEvent &e) { Refresh(); e.Skip(); });
     edit_->Bind(wxEVT_KILL_FOCUS, [this](wxFocusEvent &e) { Refresh(); e.Skip(); });
     edit_->Bind(wxEVT_MOUSEWHEEL, [](wxMouseEvent &e) { e.Skip(); });
 }
 
 wxSize InputBox::DoGetBestSize() const {
-    return FromDIP(wxSize(160, 36));
+    return FromDIP(wxSize(160, 38));
 }
 
 void InputBox::SetInputColors(const UiPalette &pal) {

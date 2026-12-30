@@ -14,7 +14,7 @@ if (-not (Test-Path $cliExe)) { throw "CLI executable not found: $cliExe" }
 $outFile = Join-Path $root $Output
 New-Item -ItemType Directory -Force (Split-Path $outFile -Parent) | Out-Null
 
-$icon = Join-Path $root "app\assets\nsu.ico"
+$icon = Join-Path $root "packaging\assets\nsu.ico"
 if (-not (Test-Path $icon)) { throw "Icon not found: $icon" }
 
 $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source

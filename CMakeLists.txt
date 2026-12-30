@@ -180,7 +180,6 @@ if(NSU_BUILD_GUI)
         src/ui/app.cpp
         src/ui/main_frame.cpp
         src/ui/dialogs.cpp
-        src/ui/toast.cpp
         src/ui/widgets.cpp
     )
 
@@ -192,7 +191,7 @@ if(NSU_BUILD_GUI)
         set(NSU_RC_DIR "${CMAKE_CURRENT_BINARY_DIR}/winres")
         file(MAKE_DIRECTORY "${NSU_RC_DIR}")
         file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/app.manifest" NSU_MANIFEST)
-        file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/app/assets/nsu.ico" NSU_ICON)
+        file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/packaging/assets/nsu.ico" NSU_ICON)
         configure_file(packaging/windows/app.rc.in "${NSU_RC_DIR}/app.rc" @ONLY)
         configure_file(packaging/windows/cli.rc.in "${NSU_RC_DIR}/cli.rc" @ONLY)
         list(APPEND NSU_GUI_SOURCES "${NSU_RC_DIR}/app.rc")
@@ -219,6 +218,9 @@ if(NSU_BUILD_GUI)
     endif()
 
     if(APPLE)
+        set(NSU_MAC_ICON "${CMAKE_CURRENT_SOURCE_DIR}/packaging/assets/NSU-NetLogin.icns")
+        set_source_files_properties("${NSU_MAC_ICON}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+        target_sources(NSU-NetLogin PRIVATE "${NSU_MAC_ICON}")
         set_target_properties(NSU-NetLogin PROPERTIES
             OUTPUT_NAME "NSU-NetLogin"
             MACOSX_BUNDLE_BUNDLE_NAME "NSU-NetLogin"
@@ -226,7 +228,7 @@ if(NSU_BUILD_GUI)
             MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
             MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
             MACOSX_BUNDLE_ICON_FILE "NSU-NetLogin.icns"
-            MACOSX_BUNDLE_COPYRIGHT "Original by L1Xu4n; cross-platform refactor by dabaizuihei"
+            MACOSX_BUNDLE_COPYRIGHT "dabaizuihei"
             MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in"
         )
     elseif(WIN32)

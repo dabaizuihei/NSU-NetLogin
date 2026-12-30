@@ -1,4 +1,25 @@
 #include "core.h"
+#include <stdio.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/select.h>
+#include <sys/time.h>
+#include <fcntl.h>
+#include <errno.h>
+#endif
+
+/* Single-instance local IPC on 127.0.0.1. Never blocks the UI thread: every socket is non-blocking
+ * and all recv waits are bounded by a shared per-poll time budget. Only messages carrying our
+ * NSUIPC1 magic prefix are accepted (plus PING health probes which get an OK reply). */
+
+#define NSU_IPC_MAGIC "NSUIPC1 "
+#define NSU_IPC_MAGIC_LEN 8
+#define NSU_IPC_ACK "NSUIPC1 OK\n"
+#define NSU_IPC_CANDIDATES 16
+#define NSU_IPC_ACK_WAIT_MS 1400
 
 #ifdef _WIN32
 typedef SOCKET nsu_sock_t;
@@ -9,131 +30,343 @@ typedef int nsu_sock_t;
 #endif
 
 static nsu_sock_t g_listen = NSU_INVALID_SOCKET;
-static int g_port;
+static int g_port = 0;
 
-static int instance_port(const char *key) {
-    unsigned long h = 2166136261u;
-    for (const unsigned char *p = (const unsigned char *)(key ? key : ""); *p; p++) {
-        h ^= *p;
-        h *= 16777619u;
-    }
-    return 47100 + (int)(h % 500u);
+static unsigned hash_key(const char *s) {
+    unsigned h = 5381u;
+    while (*s) h = h * 33u ^ (unsigned char)*s++;
+    return h;
 }
 
-static void set_nonblock(nsu_sock_t s) {
+static int candidate_port(const char *key, int idx) {
+    int base = 47100 + (int)(hash_key(key ? key : "") % 500u);
+    return base + (idx % NSU_IPC_CANDIDATES);
+}
+
+static int set_nonblock(nsu_sock_t s, int on) {
 #ifdef _WIN32
-    u_long on = 1;
-    ioctlsocket(s, FIONBIO, &on);
+    u_long mode = on ? 1u : 0u;
+    return ioctlsocket(s, FIONBIO, &mode) == 0 ? 1 : 0;
 #else
     int flags = fcntl(s, F_GETFL, 0);
-    if (flags >= 0)
-        fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0) return 0;
+    return fcntl(s, F_SETFL, on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) == 0 ? 1 : 0;
 #endif
 }
 
-int nsu_instance_claim(const char *key) {
-    struct sockaddr_in addr;
-    nsu_sock_t s;
-    int port = instance_port(key);
-    int yes = 1;
-    if (g_listen != NSU_INVALID_SOCKET)
-        return 1;
-    s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s == NSU_INVALID_SOCKET)
-        return 1; /* never block startup just because local IPC is unavailable */
-#ifndef _WIN32
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-#else
-    (void)yes;
-#endif
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(0x7F000001u);
-    addr.sin_port = htons((unsigned short)port);
-    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-#ifdef _WIN32
-        closesocket(s);
-#else
-        close(s);
-#endif
-        return 0;
-    }
-    listen(s, 4);
-    set_nonblock(s);
-    g_listen = s;
-    g_port = port;
-    return 1;
-}
-
-int nsu_instance_notify(const char *key, const char *message) {
-    struct sockaddr_in addr;
-    nsu_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
-    int port = instance_port(key);
-    char line[128];
-    size_t len;
-    if (s == NSU_INVALID_SOCKET)
-        return 0;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(0x7F000001u);
-    addr.sin_port = htons((unsigned short)port);
-    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-#ifdef _WIN32
-        closesocket(s);
-#else
-        close(s);
-#endif
-        return 0;
-    }
-    snprintf(line, sizeof(line), "%s\n", message ? message : "show");
-    len = strlen(line);
-    (void)send(s, line, (int)len, 0);
+static void close_sock(nsu_sock_t s) {
+    if (s == NSU_INVALID_SOCKET) return;
 #ifdef _WIN32
     closesocket(s);
 #else
     close(s);
 #endif
+}
+
+static int in_progress_err(void) {
+#ifdef _WIN32
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+#else
+    return errno == EINPROGRESS || errno == EWOULDBLOCK || errno == EAGAIN;
+#endif
+}
+
+static int send_flags(void) {
+#ifdef MSG_NOSIGNAL
+    return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
+}
+
+static void set_nosigpipe(nsu_sock_t s) {
+#if defined(SO_NOSIGPIPE) && !defined(_WIN32)
+    int one = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)s;
+#endif
+}
+
+/* Select with remaining ms on read or write readiness. Returns >0 when ready, 0 timeout, <0 error. */
+static int wait_fd(nsu_sock_t s, int writing, uint64_t timeout_ms) {
+    fd_set rfds, wfds;
+    struct timeval tv;
+    FD_ZERO(&rfds);
+    FD_ZERO(&wfds);
+    FD_SET(s, &rfds);
+    FD_SET(s, &wfds);
+    if (timeout_ms > 3600000u) timeout_ms = 3600000u;
+    tv.tv_sec = (long)(timeout_ms / 1000u);
+    tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+    return select((int)(s + 1), writing ? NULL : &rfds, writing ? &wfds : NULL, NULL, &tv);
+}
+
+static nsu_sock_t connect_local(int port, uint64_t timeout_ms) {
+    nsu_sock_t s = (nsu_sock_t)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == NSU_INVALID_SOCKET) return NSU_INVALID_SOCKET;
+    set_nonblock(s, 1);
+    set_nosigpipe(s);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    addr.sin_addr.s_addr = htonl(0x7f000001u); /* 127.0.0.1 only */
+    int rc = connect(s, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc == 0) return s;
+    if (!in_progress_err()) {
+        close_sock(s);
+        return NSU_INVALID_SOCKET;
+    }
+    uint64_t deadline = nsu_tick_ms() + timeout_ms;
+    while (1) {
+        uint64_t now = nsu_tick_ms();
+        if (now >= deadline) break;
+        rc = wait_fd(s, 1, deadline - now);
+        if (rc < 0) break;
+        if (rc == 0) break;
+        int soerr = 0;
+        socklen_t slen = (socklen_t)sizeof(soerr);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &slen) != 0 || soerr != 0)
+            break;
+        return s;
+    }
+    close_sock(s);
+    return NSU_INVALID_SOCKET;
+}
+
+static int send_all_nb(nsu_sock_t s, const char *data, size_t len, uint64_t budget_ms) {
+    size_t off = 0;
+    uint64_t deadline = nsu_tick_ms() + budget_ms;
+    while (off < len) {
+        uint64_t now = nsu_tick_ms();
+        if (now >= deadline) return 0;
+        int rc = wait_fd(s, 1, deadline - now);
+        if (rc <= 0) return 0;
+        int n = (int)send(s, data + off, (int)(len - off), send_flags());
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n == 0 || !in_progress_err()) return 0;
+    }
     return 1;
+}
+
+/* Receive one newline-terminated line within absolute deadline_ms. Returns line length or -1 on timeout/no data. */
+static long recv_line_nb(nsu_sock_t s, char *buf, size_t cap, uint64_t deadline_ms) {
+    if (cap < 2) return -1;
+    size_t n = 0;
+    buf[0] = '\0';
+    while (nsu_tick_ms() < deadline_ms) {
+        uint64_t now = nsu_tick_ms();
+        if (now >= deadline_ms) break;
+        int rc = wait_fd(s, 0, deadline_ms - now);
+        if (rc < 0) return -1;
+        if (rc == 0) continue;
+        int got = (int)recv(s, buf + n, (int)(cap - 1 - n), 0);
+        if (got > 0) {
+            n += (size_t)got;
+            buf[n] = '\0';
+            char *nl = strchr(buf, '\n');
+            if (nl) {
+                *nl = '\0';
+                size_t len = (size_t)(nl - buf);
+                while (len > 0 && buf[len - 1] == '\r') buf[--len] = '\0';
+                return (long)len;
+            }
+            if (n + 1 >= cap) break; /* line too long: reject */
+        } else if (got == 0) {
+            break; /* peer closed */
+        } else if (!in_progress_err()) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+/* 1 = an NSU primary is listening and answered PING; 0 = port closed; 2 = port open by other service. */
+static int probe_port(int port, uint64_t ack_wait_ms) {
+    nsu_sock_t s = connect_local(port, 120);
+    if (s == NSU_INVALID_SOCKET) return 0;
+    int result = 2;
+    if (send_all_nb(s, NSU_IPC_MAGIC "PING\n", NSU_IPC_MAGIC_LEN + 5, 200)) {
+        char line[128];
+        long n = recv_line_nb(s, line, sizeof(line), nsu_tick_ms() + ack_wait_ms);
+        if (n == NSU_IPC_MAGIC_LEN + 2 && strcmp(line, NSU_IPC_MAGIC "OK") == 0)
+            result = 1;
+    }
+    close_sock(s);
+    return result;
+}
+
+int nsu_instance_claim(const char *key) {
+    if (g_listen != NSU_INVALID_SOCKET) return 0;
+    int nonclosed[NSU_IPC_CANDIDATES];
+    /* Probe candidates in ascending order. Any live NSU primary (identified by NSUIPC1 PING/OK)
+     * wins; non-NSU listeners on candidate ports are skipped rather than falsely treated as NSU. */
+    for (int i = 0; i < NSU_IPC_CANDIDATES; i++) {
+        int st = probe_port(candidate_port(key, i), NSU_IPC_ACK_WAIT_MS);
+        if (st == 1) return 0;
+        nonclosed[i] = (st == 2) ? 1 : 0;
+    }
+    for (int i = 0; i < NSU_IPC_CANDIDATES; i++) {
+        if (nonclosed[i]) continue;
+        int port = candidate_port(key, i);
+        nsu_sock_t s = (nsu_sock_t)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == NSU_INVALID_SOCKET) continue;
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+        set_nosigpipe(s);
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((unsigned short)port);
+        addr.sin_addr.s_addr = htonl(0x7f000001u);
+        if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 8) != 0) {
+            close_sock(s);
+            continue;
+        }
+        set_nonblock(s, 1);
+        g_listen = s;
+        g_port = port;
+        return 1;
+    }
+    /* Never refuse to start the app just because local IPC ports are unavailable. */
+    g_listen = NSU_INVALID_SOCKET;
+    g_port = 0;
+    return 1;
+}
+
+int nsu_instance_notify(const char *key, const char *message) {
+    char line[512];
+    int n = snprintf(line, sizeof(line), "%s%s\n", NSU_IPC_MAGIC, message ? message : "show");
+    if (n <= 0 || n >= (int)sizeof(line)) return 0;
+    int delivered = 0;
+    /* Deliver the magic-prefixed message to every candidate port that accepts connections, so the
+     * primary is reached regardless of which fallback port it bound (unrelated services ignore it). */
+    for (int i = 0; i < NSU_IPC_CANDIDATES; i++) {
+        int port = candidate_port(key, i);
+        nsu_sock_t s = connect_local(port, 80);
+        if (s == NSU_INVALID_SOCKET) continue;
+        if (send_all_nb(s, line, (size_t)n, 150)) delivered = 1;
+        close_sock(s);
+    }
+    return delivered;
 }
 
 int nsu_instance_poll(char *message, size_t cap) {
-    nsu_sock_t client;
-    struct sockaddr_in addr;
-#ifdef _WIN32
-    int alen = sizeof(addr);
-#else
-    socklen_t alen = sizeof(addr);
-#endif
-    char buf[128];
-    int n;
-    if (g_listen == NSU_INVALID_SOCKET)
-        return 0;
-    client = accept(g_listen, (struct sockaddr *)&addr, &alen);
-    if (client == NSU_INVALID_SOCKET)
-        return 0;
-    n = (int)recv(client, buf, sizeof(buf) - 1, 0);
-#ifdef _WIN32
-    closesocket(client);
-#else
-    close(client);
-#endif
-    if (n <= 0)
-        return 0;
-    buf[n] = '\0';
-    char *nl = strchr(buf, '\n');
-    if (nl)
-        *nl = '\0';
-    nsu_strlcpy(message, buf, cap);
-    return 1;
+    if (message && cap) message[0] = '\0';
+    if (g_listen == NSU_INVALID_SOCKET) return 0;
+    uint64_t budget_end = nsu_tick_ms() + 50; /* hard cap: never block UI more than 50ms per poll */
+    int result = 0;
+    for (int i = 0; i < 8; i++) {
+        uint64_t now = nsu_tick_ms();
+        if (now >= budget_end) break;
+        nsu_sock_t c = accept(g_listen, NULL, NULL);
+        if (c == NSU_INVALID_SOCKET) break;
+        set_nonblock(c, 1);
+        set_nosigpipe(c);
+        uint64_t per_end = budget_end - now;
+        char line[256];
+        long n = recv_line_nb(c, line, sizeof(line), nsu_tick_ms() + (per_end < 30 ? per_end : 30));
+        if (n > 0 && strncmp(line, NSU_IPC_MAGIC, NSU_IPC_MAGIC_LEN) == 0) {
+            const char *cmd = line + NSU_IPC_MAGIC_LEN;
+            if (*cmd && !strchr(cmd, '\n')) {
+                send_all_nb(c, NSU_IPC_ACK, sizeof(NSU_IPC_ACK) - 1, 10);
+                close_sock(c);
+                if (strcmp(cmd, "PING") != 0 && message && cap > 0) {
+                    nsu_strlcpy(message, cmd, cap);
+                    result = 1;
+                    break;
+                }
+                continue;
+            }
+        }
+        close_sock(c);
+    }
+    return result;
 }
 
 void nsu_instance_release(void) {
-    if (g_listen != NSU_INVALID_SOCKET) {
-#ifdef _WIN32
-        closesocket(g_listen);
-#else
-        close(g_listen);
-#endif
-        g_listen = NSU_INVALID_SOCKET;
+    close_sock(g_listen);
+    g_listen = NSU_INVALID_SOCKET;
+    g_port = 0;
+}
+
+/* Offline unit tests for item 6 (no UI, loopback only, all waits bounded by timeouts). */
+int nsu_instance_tests(void) {
+    const char *key = "nsu-self-test-ipc-key";
+    int ok = 1;
+    nsu_sock_t decoy = NSU_INVALID_SOCKET;
+    nsu_sock_t client = NSU_INVALID_SOCKET;
+    int p0 = candidate_port(key, 0);
+
+    nsu_instance_release();
+
+    /* Squat the first candidate port with a non-NSU listener so claim must skip it cleanly. */
+    decoy = (nsu_sock_t)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (decoy != NSU_INVALID_SOCKET) {
+        int one = 1;
+        setsockopt(decoy, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((unsigned short)p0);
+        addr.sin_addr.s_addr = htonl(0x7f000001u);
+        if (bind(decoy, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(decoy, 4) != 0) {
+            close_sock(decoy);
+            decoy = NSU_INVALID_SOCKET;
+        }
     }
+
+    if (!nsu_instance_claim(key)) ok = 0;
+    if (g_listen == NSU_INVALID_SOCKET || g_port == p0) ok = 0;
+    if (nsu_instance_claim(key) != 0) ok = 0; /* already claimed in this process */
+    /* Port 0 decoy is open but never answers NSU PING: probe_port must classify it as non-NSU (2). */
+    if (probe_port(p0, 200) != 2) ok = 0;
+
+    /* PING on the actual NSU listener receives OK without surfacing a UI command. */
+    client = connect_local(g_port, 200);
+    if (client == NSU_INVALID_SOCKET) ok = 0;
+    if (client != NSU_INVALID_SOCKET) {
+        if (!send_all_nb(client, NSU_IPC_MAGIC "PING\n", NSU_IPC_MAGIC_LEN + 5, 100)) ok = 0;
+        char m[64];
+        nsu_instance_poll(m, sizeof(m));
+        char ack[64];
+        long an = recv_line_nb(client, ack, sizeof(ack), nsu_tick_ms() + 500);
+        if (an != NSU_IPC_MAGIC_LEN + 2 || strcmp(ack, NSU_IPC_MAGIC "OK") != 0) ok = 0;
+        close_sock(client);
+        client = NSU_INVALID_SOCKET;
+    }
+
+    /* Garbage message from a non-NSU client is ignored (never surfaces as a UI command). */
+    client = connect_local(g_port, 200);
+    if (client != NSU_INVALID_SOCKET) {
+        send_all_nb(client, "not-a-valid-message\n", 21, 100);
+        char m[64];
+        if (nsu_instance_poll(m, sizeof(m)) != 0) ok = 0;
+        close_sock(client);
+    }
+
+    nsu_instance_release();
+    if (decoy != NSU_INVALID_SOCKET) close_sock(decoy);
+
+    /* Normal claim on port 0, notify via real helper, poll returns exact command. */
+    if (!nsu_instance_claim(key) || g_port != p0) ok = 0;
+    if (!nsu_instance_notify(key, "show")) ok = 0;
+    int got_show = 0;
+    for (int t = 0; t < 50 && !got_show; t++) {
+        char m[64] = {0};
+        if (nsu_instance_poll(m, sizeof(m))) {
+            if (strcmp(m, "show") == 0) got_show = 1;
+            else ok = 0;
+        } else {
+            nsu_sleep_ms(5);
+        }
+    }
+    if (!got_show) ok = 0;
+    nsu_instance_release();
+    return ok;
 }

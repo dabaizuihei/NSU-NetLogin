@@ -50,7 +50,7 @@ bool NsuApp::OnInit() {
             "  --minimized   同 --startup\n"
             "  --check-only  仅检查校园网接口后退出\n"
             "  --version     显示版本信息\n"
-            "命令行版本（nsu）提供 login/online/logout/status/check/self-test 等子命令。\n",
+            "命令行版本（nsu）提供 login/online/logout/status/check/self-test 等子命令\n",
             NSU_VERSION);
         return false;
     }
