@@ -13,6 +13,70 @@
 #include <sys/stat.h>
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#include <io.h>
+#include <stdarg.h>
+
+/* Write UTF-8 text to real Windows consoles via UTF-16 WriteConsoleW (immune to codepage 936),
+ * and write raw UTF-8 bytes when stdout/stderr are pipes or files (CTest/CI log redirection). */
+static void nsu_cli_write_text(FILE *stream, const char *buf, size_t len) {
+    if (!len) return;
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(stream));
+    DWORD mode = 0;
+    if (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, buf, (int)len, NULL, 0);
+        if (wlen > 0) {
+            WCHAR *wbuf = (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR));
+            if (wbuf) {
+                if (MultiByteToWideChar(CP_UTF8, 0, buf, (int)len, wbuf, wlen) == wlen) {
+                    DWORD written = 0;
+                    WriteConsoleW(h, wbuf, (DWORD)wlen, &written, NULL);
+                    free(wbuf);
+                    return;
+                }
+                free(wbuf);
+            }
+        }
+    }
+    fwrite(buf, 1, len, stream);
+}
+
+static int nsu_cli_vfprintf(FILE *stream, const char *fmt, va_list ap) {
+    va_list cp;
+    va_copy(cp, ap);
+    int n = vsnprintf(NULL, 0, fmt, cp);
+    va_end(cp);
+    if (n < 0) return vfprintf(stream, fmt, ap);
+    char *buf = (char *)malloc((size_t)n + 1u);
+    if (!buf) return -1;
+    vsnprintf(buf, (size_t)n + 1u, fmt, ap);
+    nsu_cli_write_text(stream, buf, (size_t)n);
+    free(buf);
+    return n;
+}
+
+static int nsu_cli_fprintf(FILE *stream, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = nsu_cli_vfprintf(stream, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static int nsu_cli_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = nsu_cli_vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+#define fprintf nsu_cli_fprintf
+#define printf nsu_cli_printf
+#endif
+
 #define MAX_SLOTS 64
 #define MAX_NAMES 64
 
@@ -813,6 +877,33 @@ static int cmd_autostart(const char *sub) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    /* Convert UTF-16 command line arguments to UTF-8 argv so Chinese inputs parse correctly. */
+    {
+        int wargc = 0;
+        LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv && wargc > 0) {
+            char **uargv = (char **)calloc((size_t)wargc + 1u, sizeof(char *));
+            if (uargv) {
+                int ok = 1;
+                for (int i = 0; i < wargc; i++) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
+                    uargv[i] = n > 0 ? (char *)malloc((size_t)n) : NULL;
+                    if (!uargv[i] || WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, uargv[i], n, NULL, NULL) != n) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                if (ok) { argc = wargc; argv = uargv; }
+                else {
+                    for (int i = 0; i < wargc; i++) free(uargv[i]);
+                    free(uargv);
+                }
+            }
+        }
+        if (wargv) LocalFree(wargv);
+    }
+#endif
     if (argc < 2) {
         usage();
         return 0;

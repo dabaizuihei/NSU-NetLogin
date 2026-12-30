@@ -4,7 +4,7 @@
 set -euo pipefail
 
 BUILD_DIR="${1:?build directory}"
-VERSION="${2:-2.1.0}"
+VERSION="${2:-2.1.1}"
 OUT_FILE="${3:-NSU-NetLogin-v${VERSION}-linux-x86_64.AppImage}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
@@ -19,13 +19,29 @@ APPDIR="$WORK/NSU-NetLogin.AppDir"
 mkdir -p "$APPDIR/usr/bin" \
          "$APPDIR/usr/share/applications" \
          "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+mkdir -p "$APPDIR/usr/lib"
+
+# Bundle ayatana/libappindicator and dbusmenu runtime libs so tray icon works even on
+# distros that do not preinstall them. Do not bundle GTK/glib themselves (use host GTK3).
+LDCONFIG_BIN="$(command -v ldconfig 2>/dev/null || echo /sbin/ldconfig)"
+if [ -x "$LDCONFIG_BIN" ]; then
+    for soname in libayatana-appindicator3.so.1 libappindicator3.so.1 libdbusmenu-glib.so.4 libdbusmenu-gtk3.so.4; do
+        so_path="$("$LDCONFIG_BIN" -p 2>/dev/null | awk -v s="$soname" '$1 == s {print $NF; exit}')"
+        if [ -n "$so_path" ] && [ -f "$so_path" ]; then
+            cp -L "$so_path" "$APPDIR/usr/lib/$soname"
+            chmod 0755 "$APPDIR/usr/lib/$soname"
+        fi
+    done
+fi
 
 install -m 0755 "$BUILD_DIR/NSU-NetLogin" "$APPDIR/usr/bin/NSU-NetLogin"
 install -m 0755 "$BUILD_DIR/nsu" "$APPDIR/usr/bin/nsu"
 install -m 0644 "$ROOT/packaging/assets/logo.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/nsu-netlogin.png"
 install -m 0644 "$ROOT/packaging/linux/nsu-netlogin.desktop" "$APPDIR/usr/share/applications/nsu-netlogin.desktop"
 cp "$APPDIR/usr/share/applications/nsu-netlogin.desktop" "$APPDIR/nsu-netlogin.desktop"
-ln -sf usr/share/icons/hicolor/256x256/apps/nsu-netlogin.png "$APPDIR/nsu-netlogin.png"
+# Regular icon file (not a symlink) at AppDir root plus .DirIcon for AppImage launchers/docks.
+install -m 0644 "$ROOT/packaging/assets/logo.png" "$APPDIR/nsu-netlogin.png"
+ln -sf nsu-netlogin.png "$APPDIR/.DirIcon"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
@@ -34,6 +50,7 @@ if [ "${1:-}" = "cli" ]; then
     shift
     exec "$HERE/usr/bin/nsu" "$@"
 fi
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$HERE/usr/bin/NSU-NetLogin" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"

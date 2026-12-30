@@ -190,6 +190,60 @@ private:
 };
 
 
+
+class wxPopupWindow;
+class wxTimer;
+class DropdownListWindow;
+
+/* Custom-drawn dropdown (replaces native wxChoice look with rounded border,
+ * chevron indicator and a fully custom-painted popup list). */
+class DropdownCtrl : public wxPanel {
+public:
+    DropdownCtrl(wxWindow *parent, wxWindowID id,
+                 const wxString &label = wxEmptyString,
+                 const wxPoint &pos = wxDefaultPosition,
+                 const wxSize &size = wxDefaultSize);
+    ~DropdownCtrl() override;
+
+    void SetPaletteColors(const UiPalette &pal);
+
+    unsigned int GetCount() const { return items_.GetCount(); }
+    wxString GetString(unsigned int n) const { return n < items_.GetCount() ? items_.Item(n) : wxString(); }
+    void SetString(unsigned int n, const wxString &str);
+    wxString GetStringSelection() const;
+    void SetSelection(int n);
+    int GetSelection() const { return selection_; }
+    int FindString(const wxString &str, bool bCase = false) const;
+    void Clear();
+    int Append(const wxString &item);
+    void Append(const wxArrayString &strings);
+    bool Enable(bool enable) override;
+
+    wxSize DoGetBestSize() const override;
+
+    void OpenList();
+    void CloseList();
+    bool IsOpen() const;
+
+private:
+    friend class DropdownListWindow;
+    void SelectFromPopup(int index);
+
+    void OnPaint(wxPaintEvent &evt);
+    void OnLeftDown(wxMouseEvent &evt);
+    void OnEnter(wxMouseEvent &evt);
+    void OnLeave(wxMouseEvent &evt);
+    void OnKeyDown(wxKeyEvent &evt);
+    void OnCloseTimer(wxTimerEvent &evt);
+
+    UiPalette pal_;
+    wxArrayString items_;
+    int selection_ = wxNOT_FOUND;
+    bool hover_ = false;
+    wxPopupWindow *popup_ = nullptr;
+    wxTimer *timer_ = nullptr;
+};
+
 /* Custom painted input container with visible rounded border and theme-aware background. */
 class InputBox : public wxPanel {
 public:

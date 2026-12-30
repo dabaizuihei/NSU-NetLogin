@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <wx/graphics.h>
+#include <wx/display.h>
+#include <wx/popupwin.h>
+#include <wx/timer.h>
 
 wxDEFINE_EVENT(EVT_NSU_SWITCH, wxCommandEvent);
 wxDEFINE_EVENT(EVT_NSU_SEGMENT, wxCommandEvent);
@@ -510,3 +513,357 @@ void InputBox::OnPaint(wxPaintEvent &) {
     dc.DrawRoundedRectangle(2, 2, sz.x - 4, sz.y - 4, FromDIP(7));
 }
 
+/* -------------------------------------------------------------- DropdownCtrl */
+
+namespace {
+static wxString DropdownEllipsize(wxDC &dc, const wxString &text, int max_w) {
+    if (max_w <= 0) return wxString();
+    if (dc.GetTextExtent(text).x <= max_w) return text;
+    const wxString ell = wxString::FromUTF8("…");
+    wxString s = text;
+    while (!s.IsEmpty() && dc.GetTextExtent(s + ell).x > max_w) s.RemoveLast();
+    return s + ell;
+}
+}  // namespace
+
+class DropdownListWindow : public wxPopupWindow {
+public:
+    explicit DropdownListWindow(DropdownCtrl *owner)
+        : wxPopupWindow(owner, wxBORDER_NONE), owner_(owner) {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetCursor(wxCursor(wxCURSOR_HAND));
+        Bind(wxEVT_PAINT, &DropdownListWindow::OnPaint, this);
+        Bind(wxEVT_MOTION, &DropdownListWindow::OnMotion, this);
+        Bind(wxEVT_LEAVE_WINDOW, &DropdownListWindow::OnLeave, this);
+        Bind(wxEVT_LEFT_UP, &DropdownListWindow::OnLeftUp, this);
+        Bind(wxEVT_MOUSEWHEEL, &DropdownListWindow::OnWheel, this);
+    }
+
+    void ApplyGeometry() {
+        owner_->Refresh();
+        const int pad = FromDIP(5);
+        const int row_h = FromDIP(32);
+        unsigned int count = owner_->GetCount();
+        int visible = count > 8 ? 8 : (int)count;
+        if (visible < 1) visible = 1;
+        int w = owner_->GetSize().x;
+        int h = 2 * pad + visible * row_h + 2;
+        wxSize sz(w, h);
+        SetMinSize(sz);
+        SetSize(sz);
+
+        wxPoint face_tl = owner_->ClientToScreen(wxPoint(0, 0));
+        int x = face_tl.x;
+        int y = face_tl.y + owner_->GetSize().y + FromDIP(4);
+        wxDisplay disp(owner_);
+        if (disp.IsOk()) {
+            wxRect area = disp.GetClientArea();
+            if (y + h > area.y + area.height && face_tl.y - h - FromDIP(4) >= area.y)
+                y = face_tl.y - h - FromDIP(4);
+            if (x + w > area.x + area.width) x = area.x + area.width - w;
+            if (x < area.x) x = area.x;
+        }
+        SetPosition(wxPoint(x, y));
+        if (scroll_offset_ > (int)count - visible) scroll_offset_ = (int)count - visible;
+        if (scroll_offset_ < 0) scroll_offset_ = 0;
+    }
+
+private:
+    DropdownCtrl *owner_;
+    int hover_index_ = -1;
+    int scroll_offset_ = 0;
+
+    int VisibleRows() const {
+        unsigned int c = owner_->GetCount();
+        return c > 8 ? 8 : (int)c;
+    }
+
+    int IndexAt(const wxPoint &pt) const {
+        const int pad = FromDIP(5);
+        const int row_h = FromDIP(32);
+        int vis = VisibleRows();
+        if (vis <= 0 || pt.y < pad || pt.y >= pad + vis * row_h) return wxNOT_FOUND;
+        if (pt.x < 0 || pt.x > GetClientSize().x) return wxNOT_FOUND;
+        int idx = scroll_offset_ + (pt.y - pad) / row_h;
+        return (idx >= 0 && idx < (int)owner_->GetCount()) ? idx : wxNOT_FOUND;
+    }
+
+    void OnPaint(wxPaintEvent &) {
+        wxPaintDC dc(this);
+        const UiPalette &pal = owner_->pal_;
+        const wxColour &bg = pal.card;
+        wxSize sz = GetClientSize();
+        dc.SetBackground(wxBrush(bg));
+        dc.Clear();
+        dc.SetPen(wxPen(pal.border, 1));
+        dc.SetBrush(wxBrush(bg));
+        dc.DrawRectangle(0, 0, sz.x, sz.y);
+
+        const int pad = FromDIP(5);
+        const int row_h = FromDIP(32);
+        int vis = VisibleRows();
+        unsigned int count = owner_->GetCount();
+        dc.SetFont(owner_->GetFont());
+        for (int r = 0; r < vis; ++r) {
+            int idx = scroll_offset_ + r;
+            if (idx >= (int)count) break;
+            wxRect row(pad, pad + r * row_h, sz.x - 2 * pad, row_h);
+            bool sel = (idx == owner_->selection_);
+            if (idx == hover_index_) {
+                dc.SetPen(wxPen(pal.accent_soft, 1));
+                dc.SetBrush(wxBrush(pal.accent_soft));
+                dc.DrawRoundedRectangle(row.x, row.y + 1, row.width, row.height - 2, FromDIP(6));
+            } else if (sel) {
+                dc.SetPen(wxPen(pal.card_alt, 1));
+                dc.SetBrush(wxBrush(pal.card_alt));
+                dc.DrawRoundedRectangle(row.x, row.y + 1, row.width, row.height - 2, FromDIP(6));
+            }
+            wxColour fg = sel ? pal.accent : pal.text;
+            dc.SetTextForeground(fg);
+            wxString txt = DropdownEllipsize(dc, owner_->items_.Item(idx), row.width - FromDIP(32));
+            dc.DrawLabel(txt, row.Deflate(FromDIP(10), 0), wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL);
+            if (sel) {
+                int cx = row.GetRight() - FromDIP(14);
+                int cy = row.y + row.height / 2;
+                dc.SetPen(wxPen(pal.accent, 1));
+                dc.SetBrush(wxBrush(pal.accent));
+                dc.DrawCircle(wxPoint(cx, cy), FromDIP(3));
+            }
+        }
+
+        if ((int)count > vis) {
+            int track_top = pad;
+            int track_h = vis * row_h;
+            int thumb_h = std::max(FromDIP(16), track_h * vis / (int)count);
+            int max_off = (int)count - vis;
+            int thumb_y = track_top + (max_off > 0 ? (track_h - thumb_h) * scroll_offset_ / max_off : 0);
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.SetBrush(wxBrush(pal.border));
+            dc.DrawRoundedRectangle(sz.x - FromDIP(5), thumb_y, FromDIP(3), thumb_h, FromDIP(2));
+        }
+    }
+
+    void OnMotion(wxMouseEvent &evt) {
+        int idx = IndexAt(evt.GetPosition());
+        if (idx != hover_index_) {
+            hover_index_ = idx;
+            Refresh();
+        }
+    }
+
+    void OnLeave(wxMouseEvent &evt) {
+        if (hover_index_ != -1) { hover_index_ = -1; Refresh(); }
+        evt.Skip();
+    }
+
+    void OnLeftUp(wxMouseEvent &evt) {
+        int idx = IndexAt(evt.GetPosition());
+        if (idx != wxNOT_FOUND) owner_->SelectFromPopup(idx);
+    }
+
+    void OnWheel(wxMouseEvent &evt) {
+        int vis = VisibleRows();
+        int count = (int)owner_->GetCount();
+        int max_off = std::max(0, count - vis);
+        int step = evt.GetWheelRotation() < 0 ? 2 : (evt.GetWheelRotation() > 0 ? -2 : 0);
+        int next = std::max(0, std::min(max_off, scroll_offset_ + step));
+        if (next != scroll_offset_) { scroll_offset_ = next; Refresh(); }
+    }
+};
+
+DropdownCtrl::DropdownCtrl(wxWindow *parent, wxWindowID id, const wxString &label,
+                           const wxPoint &pos, const wxSize &size)
+    : wxPanel(parent, id, pos, size, wxBORDER_NONE), pal_(MakeUiPalette(false)) {
+    (void)label;
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
+    SetCanFocus(true);
+    SetCursor(wxCursor(wxCURSOR_HAND));
+    SetMinSize(FromDIP(wxSize(120, 34)));
+    timer_ = new wxTimer(this, wxID_ANY);
+    Bind(wxEVT_PAINT, &DropdownCtrl::OnPaint, this);
+    Bind(wxEVT_LEFT_DOWN, &DropdownCtrl::OnLeftDown, this);
+    Bind(wxEVT_ENTER_WINDOW, &DropdownCtrl::OnEnter, this);
+    Bind(wxEVT_LEAVE_WINDOW, &DropdownCtrl::OnLeave, this);
+    Bind(wxEVT_KEY_DOWN, &DropdownCtrl::OnKeyDown, this);
+    Bind(wxEVT_TIMER, &DropdownCtrl::OnCloseTimer, this, timer_->GetId());
+}
+
+DropdownCtrl::~DropdownCtrl() {
+    if (timer_) { timer_->Stop(); delete timer_; timer_ = nullptr; }
+    if (popup_) { popup_->Destroy(); popup_ = nullptr; }
+}
+
+bool DropdownCtrl::IsOpen() const { return popup_ && popup_->IsShown(); }
+
+void DropdownCtrl::SetPaletteColors(const UiPalette &pal) {
+    pal_ = pal;
+    Refresh();
+    if (popup_) popup_->Refresh();
+}
+
+wxSize DropdownCtrl::DoGetBestSize() const {
+    return FromDIP(wxSize(160, 34));
+}
+
+void DropdownCtrl::SetString(unsigned int n, const wxString &str) {
+    if (n >= items_.GetCount()) return;
+    items_[n] = str;
+    Refresh();
+    if (popup_ && popup_->IsShown()) popup_->Refresh();
+}
+
+wxString DropdownCtrl::GetStringSelection() const {
+    return (selection_ >= 0 && selection_ < (int)items_.GetCount()) ? items_.Item(selection_) : wxString();
+}
+
+void DropdownCtrl::SetSelection(int n) {
+    if (n == wxNOT_FOUND || n < 0) selection_ = wxNOT_FOUND;
+    else if (n < (int)items_.GetCount()) selection_ = n;
+    else return;
+    Refresh();
+    if (popup_ && popup_->IsShown()) popup_->Refresh();
+}
+
+int DropdownCtrl::FindString(const wxString &str, bool bCase) const {
+    for (size_t i = 0; i < items_.GetCount(); ++i) {
+        if (bCase ? (items_.Item(i) == str) : (items_.Item(i).Lower() == str.Lower())) return (int)i;
+    }
+    return wxNOT_FOUND;
+}
+
+void DropdownCtrl::Clear() {
+    CloseList();
+    items_.Clear();
+    selection_ = wxNOT_FOUND;
+    Refresh();
+}
+
+int DropdownCtrl::Append(const wxString &item) {
+    items_.Add(item);
+    Refresh();
+    return (int)items_.GetCount() - 1;
+}
+
+void DropdownCtrl::Append(const wxArrayString &strings) {
+    for (const wxString &s : strings) items_.Add(s);
+    Refresh();
+}
+
+bool DropdownCtrl::Enable(bool enable) {
+    bool r = wxWindow::Enable(enable);
+    if (!enable) CloseList();
+    Refresh();
+    return r;
+}
+
+void DropdownCtrl::SelectFromPopup(int index) {
+    if (index < 0 || index >= (int)items_.GetCount()) return;
+    int prev = selection_;
+    selection_ = index;
+    CloseList();
+    Refresh();
+    SetFocus();
+    if (prev != selection_) {
+        wxCommandEvent cmd(wxEVT_CHOICE, GetId());
+        cmd.SetEventObject(this);
+        cmd.SetInt(selection_);
+        cmd.SetString(GetStringSelection());
+        wxPostEvent(GetParent(), cmd);
+    }
+}
+
+void DropdownCtrl::OpenList() {
+    if (!IsEnabled()) return;
+    if (IsOpen()) { CloseList(); return; }
+    if (!popup_) popup_ = new DropdownListWindow(this);
+    static_cast<DropdownListWindow *>(popup_)->ApplyGeometry();
+    popup_->Show();
+    popup_->Refresh();
+    if (timer_) timer_->Start(60);
+    Refresh();
+}
+
+void DropdownCtrl::CloseList() {
+    if (timer_) timer_->Stop();
+    if (popup_ && popup_->IsShown()) popup_->Hide();
+    Refresh();
+}
+
+void DropdownCtrl::OnPaint(wxPaintEvent &) {
+    wxPaintDC dc(this);
+    wxSize sz = GetClientSize();
+    wxColour outer = GetParent() && GetParent()->GetBackgroundColour().IsOk()
+                         ? GetParent()->GetBackgroundColour()
+                         : pal_.card;
+    dc.SetBackground(wxBrush(outer));
+    dc.Clear();
+
+    bool enabled = IsEnabled();
+    bool open = IsOpen();
+    wxColour border = (open || (hover_ && enabled)) ? pal_.accent : pal_.border;
+    wxColour bg = enabled ? pal_.input_bg : pal_.card_alt;
+    wxColour fg = enabled ? pal_.text : pal_.faint;
+
+    dc.SetPen(wxPen(border, 1));
+    dc.SetBrush(wxBrush(bg));
+    dc.DrawRoundedRectangle(1, 1, sz.x - 2, sz.y - 2, FromDIP(7));
+
+    dc.SetFont(GetFont());
+    dc.SetTextForeground(fg);
+    int chevron_cx = sz.x - FromDIP(16);
+    int max_tw = chevron_cx - FromDIP(12) - FromDIP(12);
+    wxString txt = DropdownEllipsize(dc, GetStringSelection(), max_tw);
+    if (!txt.IsEmpty())
+        dc.DrawLabel(txt, wxRect(FromDIP(12), 1, max_tw, sz.y - 2), wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL);
+
+    wxPen cp(wxColour(open && enabled ? pal_.accent : (enabled ? pal_.muted : pal_.faint)),
+             std::max(2, FromDIP(2)));
+    dc.SetPen(cp);
+    dc.SetBrush(*wxTRANSPARENT_BRUSH);
+    int cy = sz.y / 2;
+    int half = FromDIP(4);
+    int tip = open ? -FromDIP(2) : FromDIP(2);
+    int side = -tip;
+    dc.DrawLine(wxPoint(chevron_cx - half, cy + side), wxPoint(chevron_cx, cy + tip));
+    dc.DrawLine(wxPoint(chevron_cx, cy + tip), wxPoint(chevron_cx + half, cy + side));
+}
+
+void DropdownCtrl::OnLeftDown(wxMouseEvent &evt) {
+    (void)evt;
+    if (!IsEnabled()) return;
+    SetFocus();
+    if (IsOpen()) CloseList(); else OpenList();
+}
+
+void DropdownCtrl::OnEnter(wxMouseEvent &evt) {
+    if (!hover_) { hover_ = true; Refresh(); }
+    evt.Skip();
+}
+
+void DropdownCtrl::OnLeave(wxMouseEvent &evt) {
+    if (hover_) { hover_ = false; Refresh(); }
+    evt.Skip();
+}
+
+void DropdownCtrl::OnKeyDown(wxKeyEvent &evt) {
+    int k = evt.GetKeyCode();
+    if (k == WXK_DOWN || k == WXK_RETURN || k == WXK_SPACE) {
+        if (k != WXK_DOWN && IsOpen()) { CloseList(); return; }
+        OpenList();
+        return;
+    }
+    if (k == WXK_ESCAPE) { CloseList(); return; }
+    evt.Skip();
+}
+
+void DropdownCtrl::OnCloseTimer(wxTimerEvent &evt) {
+    (void)evt;
+    if (!IsOpen()) { if (timer_) timer_->Stop(); return; }
+    if (!IsEnabled() || !IsShownOnScreen()) { CloseList(); return; }
+    wxMouseState ms = wxGetMouseState();
+    if (!ms.LeftIsDown() && !ms.RightIsDown()) return;
+    wxPoint sp = ms.GetPosition();
+    wxRect face(ClientToScreen(wxPoint(0, 0)), GetClientSize());
+    wxRect pop(popup_->GetScreenPosition(), popup_->GetSize());
+    if (!face.Contains(sp) && !pop.Contains(sp)) CloseList();
+}

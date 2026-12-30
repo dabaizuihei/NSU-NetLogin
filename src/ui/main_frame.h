@@ -13,6 +13,7 @@
 #include "widgets.h"
 
 class NsuTrayIcon;
+class AboutPanel;
 class wxSpinCtrl;
 
 enum { NSU_TRAY_OPEN = wxID_HIGHEST + 150, NSU_TRAY_EXIT };
@@ -217,9 +218,12 @@ private:
     void OnLoginFetchPackages(wxCommandEvent &evt);
     void OnConfigInput(wxCommandEvent &evt);
     void OnAbout(wxCommandEvent &evt);
+    void OnAboutBack(wxCommandEvent &evt);
     void OnSettingsPage(wxCommandEvent &evt);
     void OnBackMainPage(wxCommandEvent &evt);
     void SwitchSettingsPage(bool show_settings);
+    void SwitchToPage(int page_idx);
+    void SetWindowIcons();
     void ApplyLanguage();
     void ApplyTooltips();
     void OnLanguageSegment(wxCommandEvent &evt);
@@ -253,6 +257,7 @@ private:
     wxSimplebook *book_ = nullptr;
     wxPanel *main_page_ = nullptr;
     wxPanel *settings_page_ = nullptr;
+    AboutPanel *about_panel_ = nullptr;
     CardPanel *hero_card_ = nullptr;
     CardPanel *config_card_ = nullptr;
     CardPanel *general_card_ = nullptr;
@@ -272,14 +277,14 @@ private:
     SwitchCtrl *launch_auto_switch_ = nullptr;
     SwitchCtrl *auto_relogin_switch_ = nullptr;
     SwitchCtrl *kick_full_switch_ = nullptr;
-    wxTextCtrl *interval_spin_ = nullptr;
-    wxChoice *account_choice_ = nullptr;
+    InputBox *interval_spin_ = nullptr;
+    DropdownCtrl *account_choice_ = nullptr;
     ModernButton *del_account_btn_ = nullptr;
     UiLabel *login_err_label_ = nullptr;
     bool login_err_success_tone_ = false;
     wxString login_err_msg_zh_;
     wxString login_err_msg_en_;
-    wxChoice *package_choice_ = nullptr;
+    DropdownCtrl *package_choice_ = nullptr;
     ModernButton *login_pkg_btn_ = nullptr;
     SegmentedCtrl *theme_seg_ = nullptr;
     SegmentedCtrl *lang_seg_ = nullptr;
@@ -335,8 +340,11 @@ private:
     bool status_is_waiting_ = false;
 
     NsuTrayIcon *tray_ = nullptr;
+    struct NsuLinuxTray *linux_tray_ = nullptr;
     bool tray_ok_ = false;
     wxString tray_tip_;
+    void InitTray();
+    void RemoveTray();
 
 
     /* state */
@@ -346,7 +354,6 @@ private:
     bool state_loaded_ = false;
     bool state_explain_ = false;
     bool configured_ = false;
-    bool config_open_ = false; /* modal About dialog open */
     bool choosing_ = false;
     bool busy_ = false;
     bool destroying_ = false;

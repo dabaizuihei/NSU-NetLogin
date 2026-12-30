@@ -11,6 +11,13 @@
 #endif
 #include <wx/bmpbndl.h>
 #include "nsu_xpm.h"
+#include "tray_icon_png.h"
+#ifdef __linux__
+#include <gtk/gtk.h>
+#include <dlfcn.h>
+#include <vector>
+#include <string>
+#endif
 #include <wx/display.h>
 #include <wx/utils.h>
 #include <wx/file.h>
@@ -44,6 +51,170 @@ public:
         return menu;
     }
 };
+
+#ifdef __linux__
+/* Linux system tray via modern AppIndicator / StatusNotifierItem protocol (works on GNOME & KDE),
+ * loaded with dlopen at runtime so GTK/AppIndicator headers or hard link deps are not required
+ * beyond GTK3 (already required by wxGTK). Falls back to wxTaskBarIcon when unavailable. */
+struct NsuLinuxTray {
+    using NewWithPathFn = void *(*)(const char *, const char *, int, const char *);
+    using NewFn = void *(*)(const char *, const char *, int);
+    using SetStatusFn = void (*)(void *, int);
+    using SetIconFullFn = void (*)(void *, const char *, const char *);
+    using SetTitleFn = void (*)(void *, const char *);
+    using SetMenuFn = void (*)(void *, GtkMenu *);
+
+    void *handle = nullptr;
+    void *indicator = nullptr;
+    GtkWidget *menu = nullptr;
+    GtkWidget *open_item = nullptr;
+    GtkWidget *quit_item = nullptr;
+    NsuMainFrame *owner = nullptr;
+
+    NewWithPathFn new_with_path = nullptr;
+    NewFn new_basic = nullptr;
+    SetStatusFn set_status = nullptr;
+    SetIconFullFn set_icon_full = nullptr;
+    SetTitleFn set_title = nullptr;
+    SetMenuFn set_menu = nullptr;
+
+    ~NsuLinuxTray() { Remove(); }
+
+    static void OnOpenClicked(GtkMenuItem *, gpointer data) {
+        auto *self = static_cast<NsuLinuxTray *>(data);
+        if (self && self->owner) self->owner->HandleInstanceMessage(wxString::FromUTF8("show"));
+    }
+
+    static void OnQuitClicked(GtkMenuItem *, gpointer data) {
+        auto *self = static_cast<NsuLinuxTray *>(data);
+        if (self && self->owner) {
+            wxCommandEvent evt(wxEVT_MENU, wxID_EXIT);
+            wxPostEvent(self->owner, evt);
+        }
+    }
+
+    bool LoadLibrary() {
+        std::vector<std::string> names;
+        names.push_back("libayatana-appindicator3.so.1");
+        names.push_back("libappindicator3.so.1");
+        const char *appdir = getenv("APPDIR");
+        if (appdir && *appdir) {
+            names.push_back(std::string(appdir) + "/usr/lib/libayatana-appindicator3.so.1");
+            names.push_back(std::string(appdir) + "/usr/lib/libappindicator3.so.1");
+        }
+        for (const auto &name : names) {
+            void *h = dlopen(name.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (!h) continue;
+            auto nw = reinterpret_cast<NewWithPathFn>(dlsym(h, "app_indicator_new_with_path"));
+            auto nb = reinterpret_cast<NewFn>(dlsym(h, "app_indicator_new"));
+            auto ss = reinterpret_cast<SetStatusFn>(dlsym(h, "app_indicator_set_status"));
+            auto si = reinterpret_cast<SetIconFullFn>(dlsym(h, "app_indicator_set_icon_full"));
+            auto st = reinterpret_cast<SetTitleFn>(dlsym(h, "app_indicator_set_title"));
+            auto sm = reinterpret_cast<SetMenuFn>(dlsym(h, "app_indicator_set_menu"));
+            if ((!nw && !nb) || !ss || !si || !sm) {
+                dlclose(h);
+                continue;
+            }
+            handle = h;
+            new_with_path = nw;
+            new_basic = nb;
+            set_status = ss;
+            set_icon_full = si;
+            set_title = st;
+            set_menu = sm;
+            return true;
+        }
+        return false;
+    }
+
+    void UpdateLabels() {
+        if (!open_item || !quit_item) return;
+        wxCharBuffer o = Tr("打开主窗口", "Open Window").ToUTF8();
+        wxCharBuffer q = Tr("退出", "Quit").ToUTF8();
+        gtk_menu_item_set_label(GTK_MENU_ITEM(open_item), o.data());
+        gtk_menu_item_set_label(GTK_MENU_ITEM(quit_item), q.data());
+    }
+
+    void Retranslate() { UpdateLabels(); }
+
+    bool Create(NsuMainFrame *frame) {
+        owner = frame;
+        if (!LoadLibrary()) return false;
+
+        std::string icon_root;
+        const char *xdg_cache = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        if (xdg_cache && *xdg_cache) icon_root = std::string(xdg_cache) + "/nsu-netlogin/icons";
+        else if (home && *home) icon_root = std::string(home) + "/.cache/nsu-netlogin/icons";
+        if (icon_root.empty()) return false;
+
+        wxFileName::Mkdir(wxString::FromUTF8(icon_root.c_str()), 0755, wxPATH_MKDIR_FULL);
+        wxFileName::Mkdir(wxString::FromUTF8((icon_root + "/hicolor/64x64/apps").c_str()), 0755, wxPATH_MKDIR_FULL);
+        auto write_png = [](const std::string &path) {
+            FILE *f = fopen(path.c_str(), "wb");
+            if (!f) return false;
+            size_t wrote = fwrite(nsu_tray_icon_png, 1, nsu_tray_icon_png_size, f);
+            fclose(f);
+            return wrote == nsu_tray_icon_png_size;
+        };
+        write_png(icon_root + "/nsu-netlogin.png");
+        write_png(icon_root + "/hicolor/64x64/apps/nsu-netlogin.png");
+
+        void *ind = new_with_path
+            ? new_with_path("nsu-netlogin", "nsu-netlogin", 0, icon_root.c_str())
+            : new_basic("nsu-netlogin", "nsu-netlogin", 0);
+        if (!ind) return false;
+        indicator = ind;
+
+        menu = gtk_menu_new();
+        g_object_ref_sink(menu);
+        open_item = gtk_menu_item_new_with_label("");
+        quit_item = gtk_menu_item_new_with_label("");
+        GtkWidget *sep = gtk_separator_menu_item_new();
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), open_item);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), sep);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), quit_item);
+        gtk_widget_show(open_item);
+        gtk_widget_show(sep);
+        gtk_widget_show(quit_item);
+        UpdateLabels();
+        g_signal_connect(open_item, "activate", G_CALLBACK(OnOpenClicked), this);
+        g_signal_connect(quit_item, "activate", G_CALLBACK(OnQuitClicked), this);
+
+        set_menu(indicator, GTK_MENU(menu));
+        set_status(indicator, 1);
+        set_icon_full(indicator, "nsu-netlogin", "NSU-NetLogin");
+        return true;
+    }
+
+    void SetTip(const wxString &tip) {
+        if (!indicator) return;
+        wxCharBuffer t = tip.ToUTF8();
+        set_icon_full(indicator, "nsu-netlogin", "NSU-NetLogin");
+        if (set_title) set_title(indicator, t.data());
+    }
+
+    void Remove() {
+        if (menu) {
+            gtk_widget_destroy(menu);
+        }
+        if (indicator) {
+            if (set_status) set_status(indicator, 0);
+            g_object_unref(indicator);
+            indicator = nullptr;
+        }
+        if (menu) {
+            g_object_unref(menu);
+            menu = nullptr;
+        }
+        open_item = nullptr;
+        quit_item = nullptr;
+        /* Keep shared library mapping open to avoid late GLib idle sources jumping into unloaded code. */
+        handle = nullptr;
+    }
+};
+#endif
+
 
 static wxString U(const char *s) { return wxString::FromUTF8(s ? s : ""); }
 
@@ -109,6 +280,7 @@ static wxString LocalizeCoreErrorText(const wxString &raw) {
         {"上线成功，但保存配置失败", "Connected, but failed to save profile"},
         {"保存成功", "Saved"},
         {"开机自启设置失败", "Failed to update autostart"},
+        {"未找到图形程序，请通过图形客户端开启开机自启", "GUI executable not found. Enable autostart from the GUI"},
         {"正在准备上线", "Preparing to connect"},
         {"正在准备下线", "Preparing to disconnect"},
         {"正在排队处理请求", "Request queued"},
@@ -293,17 +465,17 @@ NsuMainFrame::NsuMainFrame(bool startup_mode, bool check_only)
 
     BuildUi();
     BindEvents();
+    SetWindowIcons();
+    {
+        wxAcceleratorEntry acc_entries[1];
+        acc_entries[0].Set(wxACCEL_CTRL, (int)'Q', wxID_EXIT);
+        SetAcceleratorTable(wxAcceleratorTable(1, acc_entries));
+    }
 
-    tray_ = new NsuTrayIcon();
-    wxIcon tray_icon(nsu_app_xpm);
-    tray_tip_ = wxString::FromUTF8("NSU-NetLogin");
-    tray_ok_ = tray_->SetIcon(tray_icon, tray_tip_);
-    tray_->Bind(wxEVT_MENU, &NsuMainFrame::OnTrayOpen, this, NSU_TRAY_OPEN);
-    tray_->Bind(wxEVT_MENU, &NsuMainFrame::OnTrayExit, this, NSU_TRAY_EXIT);
-    tray_->Bind(wxEVT_TASKBAR_LEFT_DCLICK, &NsuMainFrame::OnTrayLeftDclick, this);
+    InitTray();
 
     resident_ = true;
-    if (show_window_on_startup_) {
+    if (show_window_on_startup_ && !startup_mode_) {
         shown_once_ = true;
         Show();
     }
@@ -333,11 +505,7 @@ NsuMainFrame::~NsuMainFrame() {
     if (links_thread_.joinable()) links_thread_.join();
     if (campus_probe_thread_.joinable()) campus_probe_thread_.join();
     if (state_thread_.joinable()) state_thread_.join();
-    if (tray_) {
-        tray_->RemoveIcon();
-        delete tray_;
-        tray_ = nullptr;
-    }
+    RemoveTray();
     zero_config(&current_config_);
     zero_config(&pending_config_);
 }
@@ -453,9 +621,9 @@ void NsuMainFrame::BuildUi() {
     cfg_box->Add(cfg_head, 0, wxEXPAND | wxBOTTOM, FromDIP(8));
 
     auto *acct_row = new wxBoxSizer(wxHORIZONTAL);
-    account_choice_ = new wxChoice(config_card_, ID_CHOICE_ACCOUNT, wxDefaultPosition,
-                                   FromDIP(wxSize(180, 32)));
-    account_choice_->SetMinSize(FromDIP(wxSize(120, 32)));
+    account_choice_ = new DropdownCtrl(config_card_, ID_CHOICE_ACCOUNT, wxEmptyString, wxDefaultPosition,
+                                   FromDIP(wxSize(180, 34)));
+    account_choice_->SetMinSize(FromDIP(wxSize(120, 34)));
     acct_row->Add(account_choice_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
     config_btn_ = new ModernButton(config_card_, ID_BTN_CONFIG, Tr("保存", "Save"),
                                    ModernButton::Secondary, 32);
@@ -504,9 +672,9 @@ void NsuMainFrame::BuildUi() {
     text_labels_.push_back(pkg_lbl);
     cfg_box->Add(pkg_lbl, 0, wxBOTTOM, FromDIP(3));
     auto *pkg_row = new wxBoxSizer(wxHORIZONTAL);
-    package_choice_ = new wxChoice(config_card_, ID_CHOICE_PACKAGE, wxDefaultPosition,
-                                   FromDIP(wxSize(-1, 32)));
-    package_choice_->SetMinSize(FromDIP(wxSize(120, 32)));
+    package_choice_ = new DropdownCtrl(config_card_, ID_CHOICE_PACKAGE, wxEmptyString, wxDefaultPosition,
+                                   FromDIP(wxSize(-1, 34)));
+    package_choice_->SetMinSize(FromDIP(wxSize(120, 34)));
     pkg_row->Add(package_choice_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
     login_pkg_btn_ = new ModernButton(config_card_, ID_BTN_LOGIN_PKG, Tr("登录", "Login"),
                                       ModernButton::Primary, 32);
@@ -660,12 +828,10 @@ void NsuMainFrame::BuildUi() {
     text_labels_.push_back(ri_title);
     ri_text->Add(ri_title, 0);
     row_interval->Add(ri_text, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(12));
-    interval_spin_ = new wxTextCtrl(general_card_, ID_SPIN_CHECK_INTERVAL,
-                                    wxString::Format("%d", auto_check_interval_),
-                                    wxDefaultPosition, FromDIP(wxSize(90, 28)),
-                                    wxTE_CENTER | wxTE_PROCESS_ENTER | wxBORDER_SIMPLE);
-    interval_spin_->SetFont(LabelFont(general_card_, 0, false));
-    interval_spin_->SetMinSize(FromDIP(wxSize(90, 28)));
+    interval_spin_ = MakeInput(general_card_, ID_SPIN_CHECK_INTERVAL, wxEmptyString, wxTE_CENTER);
+    interval_spin_->ChangeValue(wxString::Format("%d", auto_check_interval_));
+    interval_spin_->TextCtrl()->SetFont(LabelFont(general_card_, 0, false));
+    interval_spin_->SetMinSize(wxSize(FromDIP(90), FromDIP(38)));
     interval_spin_->SetMaxLength(3);
     row_interval->Add(interval_spin_, 0, wxALIGN_CENTER_VERTICAL);
     gen_box->Add(row_interval, 0, wxEXPAND);
@@ -719,8 +885,10 @@ void NsuMainFrame::BuildUi() {
 
     settings_page_->SetSizer(set_outer);
 
+    about_panel_ = new AboutPanel(book_);
     book_->AddPage(main_page_, wxString::FromUTF8("主页"), true);
     book_->AddPage(settings_page_, wxString::FromUTF8("设置"), false);
+    book_->AddPage(about_panel_, Tr("关于", "About"), false);
 
     root->SetSizer(root_sizer);
     auto *frame_sizer = new wxBoxSizer(wxVERTICAL);
@@ -809,7 +977,7 @@ void NsuMainFrame::ApplyTooltips() {
     if (launch_auto_switch_) launch_auto_switch_->SetToolTip(Tr("打开软件后自动连接校园网", "Connect to the campus network automatically when the app opens"));
     if (kick_full_switch_) kick_full_switch_->SetToolTip(Tr("在线设备满员时先踢下一台设备再连接", "Disconnect an online device before connecting when slots are full"));
     if (auto_relogin_switch_) auto_relogin_switch_->SetToolTip(Tr("检测到掉线时自动重新登录校园网", "Log back in automatically when the campus network drops"));
-    if (interval_spin_) interval_spin_->SetToolTip(Tr("检测校园网登录状态的间隔秒数（5–600 秒）", "Interval in seconds between network checks (5-600)"));
+    if (interval_spin_) interval_spin_->TextCtrl()->SetToolTip(Tr("检测校园网登录状态的间隔秒数（5–600 秒）", "Interval in seconds between network checks (5-600)"));
 }
 
 void NsuMainFrame::ApplyLanguage() {
@@ -834,6 +1002,10 @@ void NsuMainFrame::ApplyLanguage() {
         lang_seg_->SetItems({Tr("跟随系统", "System"), wxString::FromUTF8("中文"), wxString::FromUTF8("English")});
         lang_seg_->SetSelection(lang_mode_);
     }
+    if (about_panel_) about_panel_->Retranslate();
+#ifdef __linux__
+    if (linux_tray_) linux_tray_->Retranslate();
+#endif
     if (account_edit_) account_edit_->SetHint(Tr("账号", "Account"));
     if (password_edit_) password_edit_->SetHint(Tr("密码", "Password"));
     if (account_choice_ && account_choice_->GetCount() > 0) {
@@ -877,11 +1049,15 @@ void NsuMainFrame::OnLanguageSegment(wxCommandEvent &evt) {
 }
 
 void NsuMainFrame::SwitchSettingsPage(bool show_settings) {
-    if (!show_settings && interval_spin_) CommitCheckInterval();
-    if (!book_ || !main_page_ || !settings_page_) return;
-    wxPanel *page = show_settings ? settings_page_ : main_page_;
+    SwitchToPage(show_settings ? 1 : 0);
+}
+
+void NsuMainFrame::SwitchToPage(int page_idx) {
+    if (!book_ || !main_page_ || !settings_page_ || !about_panel_) return;
+    if (book_->GetSelection() == 1 && page_idx != 1 && interval_spin_) CommitCheckInterval();
+    wxPanel *page = page_idx == 1 ? settings_page_ : (page_idx == 2 ? about_panel_ : main_page_);
     Freeze();
-    book_->SetSelection(show_settings ? 1 : 0);
+    book_->SetSelection(page_idx);
     SetMinSize(FromDIP(wxSize(480, 230)));
     wxSize best = page->GetBestSize();
     int fixed_w = main_page_->GetBestSize().x;
@@ -929,15 +1105,15 @@ void NsuMainFrame::ApplyTheme() {
         login_err_label_->SetTextColors(login_err_success_tone_ ? pal_.success : pal_.danger, pal_.card);
         PositionLoginError();
     }
-    for (InputBox *b : {account_edit_, password_edit_}) {
+    for (InputBox *b : {account_edit_, password_edit_, interval_spin_}) {
         if (b) b->SetInputColors(pal_);
     }
+    if (about_panel_) about_panel_->SetPaletteColors(pal_);
     for (auto *b : {online_btn_, offline_btn_, refresh_btn_, portal_btn_, config_btn_, about_btn_, settings_btn_, back_settings_btn_, del_account_btn_, login_pkg_btn_})
         if (b) b->SetPaletteColors(pal_);
     for (auto *ch : {account_choice_, package_choice_}) {
         if (!ch) continue;
-        ch->SetBackgroundColour(pal_.input_bg);
-        ch->SetForegroundColour(pal_.text);
+        ch->SetPaletteColors(pal_);
         ch->SetFont(LabelFont(config_card_, 0, false));
     }
     for (auto *b : {about_btn_, settings_btn_, back_settings_btn_})
@@ -949,12 +1125,6 @@ void NsuMainFrame::ApplyTheme() {
     if (launch_auto_switch_) launch_auto_switch_->SetPaletteColors(pal_);
     if (auto_relogin_switch_) auto_relogin_switch_->SetPaletteColors(pal_);
     if (kick_full_switch_) kick_full_switch_->SetPaletteColors(pal_);
-    if (interval_spin_) {
-        interval_spin_->SetBackgroundColour(pal_.input_bg);
-        interval_spin_->SetForegroundColour(pal_.text);
-        NsuApplyNativeTextColors(interval_spin_, pal_.input_bg, pal_.text, pal_.muted, pal_.dark);
-        interval_spin_->Refresh();
-    }
 
     if (campus_label_) campus_label_->SetTextColors(pal_.text, pal_.card);
     UpdateCampusView();
@@ -1119,6 +1289,7 @@ void NsuMainFrame::BindEvents() {
         Bind(wxEVT_TEXT_ENTER, &NsuMainFrame::OnLoginFetchPackages, this, id);
     }
     Bind(wxEVT_BUTTON, &NsuMainFrame::OnAbout, this, ID_BTN_ABOUT);
+    Bind(wxEVT_BUTTON, &NsuMainFrame::OnAboutBack, this, NSU_ID_ABOUT_BACK);
     Bind(wxEVT_BUTTON, &NsuMainFrame::OnSettingsPage, this, ID_BTN_SETTINGS);
     Bind(wxEVT_BUTTON, &NsuMainFrame::OnBackMainPage, this, ID_BTN_SETTINGS_BACK);
     Bind(wxEVT_BUTTON, &NsuMainFrame::OnPortal, this, ID_BTN_PORTAL);
@@ -1354,14 +1525,19 @@ void NsuMainFrame::UpdateDynamicControls() {
     if (interval_spin_) interval_spin_->Enable(!ui_busy);
     portal_btn_->Enable(!ui_busy);
 
-    if (tray_ && tray_ok_) {
+    if (tray_ok_) {
         wxString tip = wxString::FromUTF8("NSU-NetLogin");
         if (campus_verification_) tip += Tr("\n需要电话验证", "\nPhone Verification");
         else if (campus_state_.selected == 1) tip += Tr("\n已上线", "\nOnline");
         else if (campus_state_.selected == 0) tip += Tr("\n未上线", "\nOffline");
         if (!campus_env_ok_) tip += Tr("\n非校园网环境·后台待命", "\nOff Campus Network");
         if (tip != tray_tip_) {
-            tray_->SetIcon(wxIcon(nsu_app_xpm), tip);
+#ifdef __linux__
+            if (linux_tray_) {
+                linux_tray_->SetTip(tip);
+            } else
+#endif
+            if (tray_) tray_->SetIcon(wxIcon(nsu_app_xpm), tip);
             tray_tip_ = tip;
         }
     }
@@ -2265,7 +2441,7 @@ void NsuMainFrame::OnStateLoaded(NsuStateEvent &evt) {
 
     if (!shown_once_) {
         shown_once_ = true;
-        if (!show_window_on_startup_ && tray_ok_) {
+        if ((!show_window_on_startup_ || startup_mode_) && tray_ok_) {
             /* 关闭“启动时弹出主窗口”：静默启动，直接驻留系统托盘 */
             Hide();
         } else {
@@ -2931,7 +3107,7 @@ void NsuMainFrame::OnDeleteAccount(wxCommandEvent &evt) {
 
 void NsuMainFrame::OnStartupToggle(wxCommandEvent &evt) {
     (void)evt;
-    if (busy_ || config_open_ || choosing_) return;
+    if (busy_ || choosing_) return;
     RefreshState(false);
     if (installed_ < 0) {
         SetStatus(wxString::FromUTF8("无法确认自启状态，请检查系统自启设置后重试"), 1);
@@ -2952,11 +3128,29 @@ void NsuMainFrame::OnStartupToggle(wxCommandEvent &evt) {
 
 void NsuMainFrame::OnAbout(wxCommandEvent &evt) {
     (void)evt;
-    if (busy_ || config_open_ || choosing_) return;
-    config_open_ = true;
-    AboutDialog dlg(this);
-    dlg.ShowModal();
-    config_open_ = false;
+    if (busy_ || choosing_) return;
+    SwitchToPage(2);
+    if (about_panel_) about_panel_->StartPageCheck();
+}
+
+void NsuMainFrame::OnAboutBack(wxCommandEvent &evt) {
+    (void)evt;
+    SwitchToPage(0);
+}
+
+void NsuMainFrame::SetWindowIcons() {
+#ifdef _WIN32
+    wxIconBundle bundle;
+    wxIcon big_icon, small_icon;
+    HMODULE mod = GetModuleHandleW(nullptr);
+    HICON h_big = mod ? (HICON)::LoadImageW(mod, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) : nullptr;
+    HICON h_small = mod ? (HICON)::LoadImageW(mod, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) : nullptr;
+    if (h_big && big_icon.CreateFromHICON(h_big)) bundle.AddIcon(big_icon);
+    if (h_small && small_icon.CreateFromHICON(h_small)) bundle.AddIcon(small_icon);
+    if (!bundle.IsEmpty()) SetIcons(bundle);
+#else
+    SetIcon(wxIcon(nsu_logo_xpm));
+#endif
 }
 
 void NsuMainFrame::OnPortal(wxCommandEvent &evt) {
@@ -2973,7 +3167,7 @@ void NsuMainFrame::OnClose(wxCloseEvent &evt) {
         Hide();
         return;
     }
-    if (config_open_ || choosing_) {
+    if (choosing_) {
         if (evt.CanVeto()) evt.Veto();
         return;
     }
@@ -3023,6 +3217,40 @@ void NsuMainFrame::HandleInstanceMessage(const wxString &message) {
     }
 }
 
+void NsuMainFrame::InitTray() {
+    tray_tip_ = wxString::FromUTF8("NSU-NetLogin");
+#ifdef __linux__
+    linux_tray_ = new NsuLinuxTray();
+    if (linux_tray_->Create(this)) {
+        tray_ok_ = true;
+        linux_tray_->SetTip(tray_tip_);
+        return;
+    }
+    delete linux_tray_;
+    linux_tray_ = nullptr;
+#endif
+    tray_ = new NsuTrayIcon();
+    tray_ok_ = tray_->SetIcon(wxIcon(nsu_app_xpm), tray_tip_);
+    tray_->Bind(wxEVT_MENU, &NsuMainFrame::OnTrayOpen, this, NSU_TRAY_OPEN);
+    tray_->Bind(wxEVT_MENU, &NsuMainFrame::OnTrayExit, this, NSU_TRAY_EXIT);
+    tray_->Bind(wxEVT_TASKBAR_LEFT_DCLICK, &NsuMainFrame::OnTrayLeftDclick, this);
+}
+
+void NsuMainFrame::RemoveTray() {
+#ifdef __linux__
+    if (linux_tray_) {
+        delete linux_tray_;
+        linux_tray_ = nullptr;
+    }
+#endif
+    if (tray_) {
+        tray_->RemoveIcon();
+        delete tray_;
+        tray_ = nullptr;
+    }
+    tray_ok_ = false;
+}
+
 void NsuMainFrame::OnTrayOpen(wxCommandEvent &evt) {
     (void)evt;
     HandleInstanceMessage(wxString::FromUTF8("show"));
@@ -3036,17 +3264,14 @@ void NsuMainFrame::OnTrayExit(wxCommandEvent &evt) {
 void NsuMainFrame::OnExit(wxCommandEvent &evt) {
     (void)evt;
     CommitWindowPosition();
-    if (config_open_ || choosing_) return;
+    if (choosing_) return;
     if (destroying_) return;
     if (busy_) {
         nsu_cancel_connect();
         nsu_cancel_inspect();
     }
     resident_ = false;
-    if (tray_) {
-        tray_->RemoveIcon();
-        tray_ok_ = false;
-    }
+    RemoveTray();
     Destroy();
 }
 
@@ -3066,8 +3291,5 @@ void NsuMainFrame::OnPowerResume(wxPowerEvent &evt) {
 
 void NsuMainFrame::DisableResidentForTest() {
     resident_ = false;
-    if (tray_) {
-        tray_->RemoveIcon();
-        tray_ok_ = false;
-    }
+    RemoveTray();
 }

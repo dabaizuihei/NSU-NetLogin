@@ -14,18 +14,18 @@
 
 从 [Releases](https://github.com/dabaizuihei/NSU-NetLogin/releases) 获取对应平台的安装包，或在软件「关于」页点击「检查更新」直接下载并校验更新包。手动安装时按平台运行：
 
-- **Windows**：x64 设备运行 `NSU-NetLogin-v2.1.0-windows-x64-setup.exe`，ARM64 设备运行 `NSU-NetLogin-v2.1.0-windows-arm64-setup.exe`（按当前用户安装，无需管理员权限），开始菜单和桌面会创建快捷方式；程序目录同时包含图形界面程序 `NSU-NetLogin.exe` 和命令行工具 `nsu.exe`。
+- **Windows**：x64 设备运行 `NSU-NetLogin-v2.1.1-windows-x64-setup.exe`，ARM64 设备运行 `NSU-NetLogin-v2.1.1-windows-arm64-setup.exe`（按当前用户安装，无需管理员权限），开始菜单和桌面会创建快捷方式；程序目录同时包含图形界面程序 `NSU-NetLogin.exe` 和命令行工具 `nsu.exe`。
 - **macOS**：打开 DMG，将 `NSU-NetLogin.app` 拖入「应用程序」。未使用开发者证书签名，首次打开如被系统拦截，请在「系统设置 → 隐私与安全性」中允许，或执行：
   ```bash
   xattr -dr com.apple.quarantine /Applications/NSU-NetLogin.app
   ```
 - **Linux**：赋予执行权限后直接运行图形界面：
   ```bash
-  chmod +x NSU-NetLogin-v2.1.0-linux-x86_64.AppImage
-  ./NSU-NetLogin-v2.1.0-linux-x86_64.AppImage
-  # ARM64 设备改用 NSU-NetLogin-v2.1.0-linux-arm64.AppImage
+  chmod +x NSU-NetLogin-v2.1.1-linux-x86_64.AppImage
+  ./NSU-NetLogin-v2.1.1-linux-x86_64.AppImage
+  # ARM64 设备改用 NSU-NetLogin-v2.1.1-linux-arm64.AppImage
   ```
-  AppImage 内的命令行通过 `cli` 子命令调用，例如 `./NSU-NetLogin-v2.1.0-linux-x86_64.AppImage cli self-test`。
+  AppImage 内的命令行通过 `cli` 子命令调用，例如 `./NSU-NetLogin-v2.1.1-linux-x86_64.AppImage cli self-test`。
 
 <br />
 

@@ -6,6 +6,7 @@
 
 int nsu_protocol_tests(void);
 int nsu_instance_tests(void);
+int nsu_autostart_tests(void);
 
 int nsu_print_des_vector(void) {
     char hex[256];
@@ -264,6 +265,10 @@ int nsu_core_tests(void) {
     }
     if (!nsu_instance_tests()) {
         fprintf(stderr, "instance ipc tests failed\n");
+        fail++;
+    }
+    if (!nsu_autostart_tests()) {
+        fprintf(stderr, "autostart tests failed\n");
         fail++;
     }
     {

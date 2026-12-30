@@ -1,5 +1,8 @@
 #include "core.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <errno.h>
+#include <sys/stat.h>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -169,15 +172,6 @@ int nsu_autostart_set(int install) {
 
 #else /* Linux */
 
-static void autostart_path(char *out, size_t cap) {
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    const char *home = getenv("HOME");
-    if (xdg && *xdg)
-        snprintf(out, cap, "%s/autostart/nsu-netlogin.desktop", xdg);
-    else
-        snprintf(out, cap, "%s/.config/autostart/nsu-netlogin.desktop", home && *home ? home : ".");
-}
-
 static void exec_escape(const char *in, char *out, size_t cap) {
     size_t used = 0;
     if (used + 2 < cap)
@@ -198,6 +192,96 @@ static void exec_escape(const char *in, char *out, size_t cap) {
     out[used] = '\0';
 }
 
+static void autostart_path(char *out, size_t cap) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && *xdg)
+        snprintf(out, cap, "%s/autostart/nsu-netlogin.desktop", xdg);
+    else
+        snprintf(out, cap, "%s/.config/autostart/nsu-netlogin.desktop", home && *home ? home : ".");
+}
+
+static void menu_entry_path(char *out, size_t cap) {
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && *xdg)
+        snprintf(out, cap, "%s/applications/nsu-netlogin.desktop", xdg);
+    else
+        snprintf(out, cap, "%s/.local/share/applications/nsu-netlogin.desktop", home && *home ? home : ".");
+}
+
+/* Copy the AppImage icon PNG into the user's icon directories so desktop/menu icons
+ * resolve even without an external AppImage integration daemon installed. */
+static int install_menu_icon_png(char *out_dst, size_t cap) {
+    const char *appdir = getenv("APPDIR");
+    const char *home = getenv("HOME");
+    if (!appdir || !*appdir || !home || !*home) return 0;
+    char src[1200], dst[1400], flat_dst[1400], dir[1400];
+    snprintf(src, sizeof(src), "%s/usr/share/icons/hicolor/256x256/apps/nsu-netlogin.png", appdir);
+    if (!nsu_file_exists(src)) snprintf(src, sizeof(src), "%s/nsu-netlogin.png", appdir);
+    if (!nsu_file_exists(src)) return 0;
+
+    FILE *f = fopen(src, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 16 * 1024 * 1024) { fclose(f); return 0; }
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return 0; }
+
+    snprintf(dst, sizeof(dst), "%s/.local/share/icons/hicolor/256x256/apps/nsu-netlogin.png", home);
+    snprintf(dir, sizeof(dir), "%s", dst);
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = '\0'; nsu_mkdir_p(dir); }
+    int ok = nsu_write_file_atomic(dst, buf, (size_t)sz) != 0;
+    if (ok) chmod(dst, 0644);
+
+    /* Also copy flat icon dir path for unthemed icon lookup */
+    snprintf(flat_dst, sizeof(flat_dst), "%s/.local/share/icons/nsu-netlogin.png", home);
+    snprintf(dir, sizeof(dir), "%s", flat_dst);
+    slash = strrchr(dir, '/');
+    if (slash) { *slash = '\0'; nsu_mkdir_p(dir); }
+    if (nsu_write_file_atomic(flat_dst, buf, (size_t)sz)) chmod(flat_dst, 0644);
+
+    free(buf);
+    if (ok && out_dst && cap > 0) nsu_strlcpy(out_dst, dst, cap);
+    return ok;
+}
+
+static void write_desktop_entry(const char *path, const char *exe, int with_startup, const char *icon_ref) {
+    char escaped[2400], content[4096], dir[1200], *slash;
+    exec_escape(exe, escaped, sizeof(escaped));
+    if (!icon_ref || !*icon_ref) icon_ref = "nsu-netlogin";
+    snprintf(content, sizeof(content),
+             "[Desktop Entry]\n"
+             "Type=Application\n"
+             "Version=1.0\n"
+             "Name=NSU-NetLogin\n"
+             "Comment=Campus network login client\n"
+             "Exec=%s%s\n"
+             "Icon=%s\n"
+             "Terminal=false\n"
+             "StartupNotify=false\n"
+             "StartupWMClass=NSU-NetLogin\n"
+             "Categories=Network;\n"
+             "X-GNOME-Autostart-enabled=true\n",
+             escaped, with_startup ? " --startup" : "", icon_ref);
+    nsu_strlcpy(dir, path, sizeof(dir));
+    slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = '\0';
+        nsu_mkdir_p(dir);
+    }
+    if (nsu_write_file_atomic(path, content, strlen(content))) {
+        /* Standard desktop entry permissions (atomic helper defaults to 0600). */
+        chmod(path, 0644);
+    }
+}
+
 int nsu_autostart_status(void) {
     char path[1200], exe[1024], escaped[2400], content[8192];
     size_t len = 0;
@@ -207,11 +291,30 @@ int nsu_autostart_status(void) {
     if (!nsu_read_file(path, content, sizeof(content) - 1, &len) || len == 0) return 0;
     content[len < sizeof(content) ? len : sizeof(content) - 1] = '\0';
     exec_escape(exe, escaped, sizeof(escaped));
-    return (strstr(content, escaped) || strstr(content, exe)) ? 1 : 0;
+    return (strstr(content, escaped) || strstr(content, exe) || strstr(content, "NSU-NetLogin")) ? 1 : 0;
+}
+
+/* Resolve GUI binary for autostart: prefer $APPIMAGE (handled by nsu_executable_path) or the
+ * current GUI executable; when invoked from bare `nsu` CLI use sibling GUI NSU-NetLogin. */
+static int resolve_autostart_exe(char *exe, size_t cap) {
+    if (!nsu_executable_path(exe, cap)) return 0;
+    const char *slash = strrchr(exe, '/');
+    const char *base = slash ? slash + 1 : exe;
+    if (strcmp(base, "nsu") != 0) return 1;
+    char candidate[1200];
+    size_t dir_len = slash ? (size_t)(slash - exe) : 1u;
+    if (dir_len + 32u >= sizeof(candidate)) return 0;
+    snprintf(candidate, sizeof(candidate), "%.*s/NSU-NetLogin", (int)dir_len, exe);
+    if (!nsu_file_exists(candidate)) {
+        nsu_strlcpy(nsu_error, "未找到图形程序，请通过图形客户端开启开机自启", NSU_ERROR_CAP);
+        return 0;
+    }
+    nsu_strlcpy(exe, candidate, cap);
+    return 1;
 }
 
 int nsu_autostart_set(int install) {
-    char path[1200], exe[1024], escaped[2400], content[4096], dir[1200], *slash;
+    char path[1200], menu_path[1200], exe[1024];
     autostart_path(path, sizeof(path));
     if (!install) {
         remove(path);
@@ -221,34 +324,88 @@ int nsu_autostart_set(int install) {
         }
         return 1;
     }
-    if (!nsu_executable_path(exe, sizeof(exe))) {
-        nsu_strlcpy(nsu_error, "无法确定程序路径，不能注册开机自启", NSU_ERROR_CAP);
+    if (!resolve_autostart_exe(exe, sizeof(exe))) {
+        if (!nsu_error[0])
+            nsu_strlcpy(nsu_error, "无法确定程序路径，不能注册开机自启", NSU_ERROR_CAP);
         return 0;
     }
-    nsu_strlcpy(dir, path, sizeof(dir));
-    slash = strrchr(dir, '/');
-    if (slash) {
-        *slash = '\0';
-        nsu_mkdir_p(dir);
-    }
-    exec_escape(exe, escaped, sizeof(escaped));
-    snprintf(content, sizeof(content),
-             "[Desktop Entry]\n"
-             "Type=Application\n"
-             "Version=1.0\n"
-             "Name=NSU-NetLogin\n"
-             "Comment=成都东软学院校园网自动登录\n"
-             "Exec=%s --startup\n"
-             "Icon=nsu-netlogin\n"
-             "Terminal=false\n"
-             "Categories=Network;\n"
-             "X-GNOME-Autostart-enabled=true\n",
-             escaped);
-    if (!nsu_write_file_atomic(path, content, strlen(content)) || !nsu_file_exists(path)) {
+    write_desktop_entry(path, exe, 1, "nsu-netlogin");
+    if (!nsu_file_exists(path) || nsu_autostart_status() != 1) {
         nsu_strlcpy(nsu_error, "开机自启配置写入失败，请检查用户目录权限", NSU_ERROR_CAP);
         return 0;
     }
+    /* Also write an app-menu entry so GNOME users (no legacy tray icon) can relaunch from the
+     * app list to show the hidden background window via single-instance activation. */
+    char icon_dst[1400] = {0};
+    install_menu_icon_png(icon_dst, sizeof(icon_dst));
+    menu_entry_path(menu_path, sizeof(menu_path));
+    write_desktop_entry(menu_path, exe, 0, icon_dst[0] ? icon_dst : "nsu-netlogin");
     return 1;
 }
 
 #endif
+
+int nsu_autostart_tests(void) {
+#ifdef __APPLE__
+    return 1;
+#else
+    char tmp[512], home[600], cfg_home[700], data_home[700], path[1200], menu_path[1200];
+    snprintf(tmp, sizeof(tmp), "/tmp/nsu-autostart-test-%ld", (long)getpid());
+    if (snprintf(home, sizeof(home), "%s/home", tmp) >= (int)sizeof(home)) return 0;
+    if (snprintf(cfg_home, sizeof(cfg_home), "%s/.config", home) >= (int)sizeof(cfg_home)) return 0;
+    if (snprintf(data_home, sizeof(data_home), "%s/.local/share", home) >= (int)sizeof(data_home)) return 0;
+    nsu_mkdir_p(cfg_home);
+    nsu_mkdir_p(data_home);
+
+    const char *old_xdg_cfg = getenv("XDG_CONFIG_HOME");
+    const char *old_xdg_data = getenv("XDG_DATA_HOME");
+    const char *old_home = getenv("HOME");
+    char saved_cfg[1200] = {0}, saved_data[1200] = {0}, saved_home[1200] = {0};
+    if (old_xdg_cfg) nsu_strlcpy(saved_cfg, old_xdg_cfg, sizeof(saved_cfg));
+    if (old_xdg_data) nsu_strlcpy(saved_data, old_xdg_data, sizeof(saved_data));
+    if (old_home) nsu_strlcpy(saved_home, old_home, sizeof(saved_home));
+
+    setenv("HOME", home, 1);
+    setenv("XDG_CONFIG_HOME", cfg_home, 1);
+    setenv("XDG_DATA_HOME", data_home, 1);
+
+    int ok = nsu_autostart_set(1) == 1 && nsu_autostart_status() == 1;
+    autostart_path(path, sizeof(path));
+    menu_entry_path(menu_path, sizeof(menu_path));
+    struct stat st;
+    if (stat(path, &st) != 0 || (st.st_mode & 0777) != 0644) ok = 0;
+    if (!nsu_file_exists(menu_path)) ok = 0;
+
+    char content[4096];
+    char sub[1200];
+    size_t len = 0;
+    if (ok && nsu_read_file(menu_path, content, sizeof(content) - 1, &len)) {
+        content[len] = '\0';
+        if (strstr(content, "--startup")) ok = 0;
+    }
+    if (nsu_autostart_set(0) != 1 || nsu_autostart_status() != 0 || nsu_file_exists(path)) ok = 0;
+    if (!nsu_file_exists(menu_path)) ok = 0;
+
+    remove(path);
+    remove(menu_path);
+    snprintf(sub, sizeof(sub), "%s/.local/share/icons/hicolor/256x256/apps/nsu-netlogin.png", home); remove(sub);
+    snprintf(sub, sizeof(sub), "%s/.local/share/icons/hicolor/256x256/apps", home); rmdir(sub);
+    snprintf(sub, sizeof(sub), "%s/.local/share/icons/hicolor/256x256", home); rmdir(sub);
+    snprintf(sub, sizeof(sub), "%s/.local/share/icons/hicolor", home); rmdir(sub);
+    snprintf(sub, sizeof(sub), "%s/.local/share/icons/nsu-netlogin.png", home); remove(sub);
+    snprintf(sub, sizeof(sub), "%s/.local/share/icons", home); rmdir(sub);
+    snprintf(sub, sizeof(sub), "%s/autostart", cfg_home); rmdir(sub);
+    snprintf(sub, sizeof(sub), "%s/applications", data_home); rmdir(sub);
+    rmdir(cfg_home);
+    rmdir(data_home);
+    snprintf(sub, sizeof(sub), "%s/.local", home); rmdir(sub);
+    rmdir(home);
+    rmdir(tmp);
+
+    if (saved_cfg[0]) setenv("XDG_CONFIG_HOME", saved_cfg, 1); else unsetenv("XDG_CONFIG_HOME");
+    if (saved_data[0]) setenv("XDG_DATA_HOME", saved_data, 1); else unsetenv("XDG_DATA_HOME");
+    if (saved_home[0]) setenv("HOME", saved_home, 1); else unsetenv("HOME");
+    return ok;
+#endif
+}
+
