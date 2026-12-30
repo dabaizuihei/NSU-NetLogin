@@ -22,7 +22,7 @@ jobs:
             cli: ./build/nsu.exe
             cmake_args: ""
             package: dist/NSU-NetLogin-v2.0.0-windows-x64-setup.exe
-          - os: macos-latest
+          - os: macos-13
             artifact: macos
             cli: ./build/nsu
             cmake_args: -DNSU_UNIVERSAL=ON
