@@ -6,6 +6,9 @@
 #include <wx/display.h>
 #include <wx/popupwin.h>
 #include <wx/timer.h>
+#ifdef __linux__
+#include <gtk/gtk.h>
+#endif
 
 wxDEFINE_EVENT(EVT_NSU_SWITCH, wxCommandEvent);
 wxDEFINE_EVENT(EVT_NSU_SEGMENT, wxCommandEvent);
@@ -537,6 +540,36 @@ public:
         Bind(wxEVT_LEAVE_WINDOW, &DropdownListWindow::OnLeave, this);
         Bind(wxEVT_LEFT_UP, &DropdownListWindow::OnLeftUp, this);
         Bind(wxEVT_MOUSEWHEEL, &DropdownListWindow::OnWheel, this);
+        Bind(wxEVT_KEY_DOWN, &DropdownListWindow::OnKeyDown, this);
+    }
+
+    void ResetKeyIndex(int sel) {
+        key_index_ = sel >= 0 ? sel : 0;
+        hover_index_ = -1;
+        wheel_accum_ = 0;
+    }
+
+    void MoveKeyHighlight(int delta) {
+        int count = (int)owner_->GetCount();
+        if (count <= 0) return;
+        int base = key_index_;
+        if (base < 0 || base >= count) base = owner_->selection_ >= 0 ? owner_->selection_ : 0;
+        int next = base + delta;
+        if (next < 0) next = 0;
+        if (next >= count) next = count - 1;
+        key_index_ = next;
+        hover_index_ = next;
+        int vis = std::max(1, VisibleRows());
+        if (key_index_ < scroll_offset_) scroll_offset_ = key_index_;
+        if (key_index_ >= scroll_offset_ + vis) scroll_offset_ = key_index_ - vis + 1;
+        Refresh();
+    }
+
+    void SelectKeyHighlight() {
+        if (key_index_ >= 0 && key_index_ < (int)owner_->GetCount())
+            owner_->SelectFromPopup(key_index_);
+        else
+            owner_->CloseList();
     }
 
     void ApplyGeometry() {
@@ -551,6 +584,18 @@ public:
         wxSize sz(w, h);
         SetMinSize(sz);
         SetSize(sz);
+#ifdef __linux__
+        /* wxGTK wxPopupWindow::DoSetSize only sets size-request on the outer GTK_WINDOW_POPUP, which
+         * is non-resizable and keeps its old height when reused (e.g. 2 items -> 3 items after adding
+         * a second account). Sync the inner client widget (wxPizza) size-request too so both outer
+         * window and client area grow and shrink to the exact row height. */
+        GtkWidget *outer = GTK_WIDGET(GetHandle());
+        if (outer && GTK_IS_BIN(outer)) {
+            gtk_widget_set_size_request(outer, sz.x, sz.y);
+            GtkWidget *inner = gtk_bin_get_child(GTK_BIN(outer));
+            if (inner) gtk_widget_set_size_request(inner, sz.x, sz.y);
+        }
+#endif
 
         wxPoint face_tl = owner_->ClientToScreen(wxPoint(0, 0));
         int x = face_tl.x;
@@ -572,6 +617,8 @@ private:
     DropdownCtrl *owner_;
     int hover_index_ = -1;
     int scroll_offset_ = 0;
+    int key_index_ = 0;
+    int wheel_accum_ = 0;
 
     int VisibleRows() const {
         unsigned int c = owner_->GetCount();
@@ -665,9 +712,27 @@ private:
         int vis = VisibleRows();
         int count = (int)owner_->GetCount();
         int max_off = std::max(0, count - vis);
-        int step = evt.GetWheelRotation() < 0 ? 2 : (evt.GetWheelRotation() > 0 ? -2 : 0);
-        int next = std::max(0, std::min(max_off, scroll_offset_ + step));
+        /* Accumulate wheel/touchpad deltas and move 1 row per full notch so small touchpad
+         * scrolls feel precise instead of jumping 2 rows every event. */
+        wheel_accum_ += evt.GetWheelRotation();
+        int unit = std::max(1, evt.GetWheelDelta());
+        int steps = wheel_accum_ / unit;
+        if (steps == 0) return;
+        wheel_accum_ -= steps * unit;
+        if (steps > vis) steps = vis;
+        if (steps < -vis) steps = -vis;
+        int next = std::max(0, std::min(max_off, scroll_offset_ - steps));
         if (next != scroll_offset_) { scroll_offset_ = next; Refresh(); }
+        else wheel_accum_ = 0;
+    }
+
+    void OnKeyDown(wxKeyEvent &evt) {
+        int k = evt.GetKeyCode();
+        if (k == WXK_DOWN || k == WXK_UP || k == WXK_RETURN || k == WXK_SPACE || k == WXK_ESCAPE) {
+            owner_->HandleKeyCode(k);
+            return;
+        }
+        evt.Skip();
     }
 };
 
@@ -758,24 +823,24 @@ bool DropdownCtrl::Enable(bool enable) {
 
 void DropdownCtrl::SelectFromPopup(int index) {
     if (index < 0 || index >= (int)items_.GetCount()) return;
-    int prev = selection_;
     selection_ = index;
     CloseList();
     Refresh();
     SetFocus();
-    if (prev != selection_) {
-        wxCommandEvent cmd(wxEVT_CHOICE, GetId());
-        cmd.SetEventObject(this);
-        cmd.SetInt(selection_);
-        cmd.SetString(GetStringSelection());
-        wxPostEvent(GetParent(), cmd);
-    }
+    /* Match native wxChoice: re-selecting the same item still notifies the owner so it can
+     * restore form fields from the saved profile. */
+    wxCommandEvent cmd(wxEVT_CHOICE, GetId());
+    cmd.SetEventObject(this);
+    cmd.SetInt(selection_);
+    cmd.SetString(GetStringSelection());
+    wxPostEvent(GetParent(), cmd);
 }
 
 void DropdownCtrl::OpenList() {
     if (!IsEnabled()) return;
     if (IsOpen()) { CloseList(); return; }
     if (!popup_) popup_ = new DropdownListWindow(this);
+    static_cast<DropdownListWindow *>(popup_)->ResetKeyIndex(selection_);
     static_cast<DropdownListWindow *>(popup_)->ApplyGeometry();
     popup_->Show();
     popup_->Refresh();
@@ -845,14 +910,30 @@ void DropdownCtrl::OnLeave(wxMouseEvent &evt) {
     evt.Skip();
 }
 
-void DropdownCtrl::OnKeyDown(wxKeyEvent &evt) {
-    int k = evt.GetKeyCode();
-    if (k == WXK_DOWN || k == WXK_RETURN || k == WXK_SPACE) {
-        if (k != WXK_DOWN && IsOpen()) { CloseList(); return; }
-        OpenList();
+void DropdownCtrl::HandleKeyCode(int k) {
+    if (!IsEnabled()) return;
+    if (k == WXK_DOWN || k == WXK_UP) {
+        if (!IsOpen()) OpenList();
+        else static_cast<DropdownListWindow *>(popup_)->MoveKeyHighlight(k == WXK_DOWN ? 1 : -1);
         return;
     }
-    if (k == WXK_ESCAPE) { CloseList(); return; }
+    if (k == WXK_RETURN || k == WXK_SPACE) {
+        if (!IsOpen()) OpenList();
+        else static_cast<DropdownListWindow *>(popup_)->SelectKeyHighlight();
+        return;
+    }
+    if (k == WXK_ESCAPE) {
+        if (IsOpen()) { CloseList(); SetFocus(); }
+        return;
+    }
+}
+
+void DropdownCtrl::OnKeyDown(wxKeyEvent &evt) {
+    int k = evt.GetKeyCode();
+    if (k == WXK_DOWN || k == WXK_UP || k == WXK_RETURN || k == WXK_SPACE || k == WXK_ESCAPE) {
+        HandleKeyCode(k);
+        return;
+    }
     evt.Skip();
 }
 
@@ -860,6 +941,10 @@ void DropdownCtrl::OnCloseTimer(wxTimerEvent &evt) {
     (void)evt;
     if (!IsOpen()) { if (timer_) timer_->Stop(); return; }
     if (!IsEnabled() || !IsShownOnScreen()) { CloseList(); return; }
+    /* Close when switching to another app or moving focus away (Tab, click another control). */
+    if (wxTheApp && !wxTheApp->IsActive()) { CloseList(); return; }
+    wxWindow *focus = wxWindow::FindFocus();
+    if (focus && focus != this && focus != popup_) { CloseList(); return; }
     wxMouseState ms = wxGetMouseState();
     if (!ms.LeftIsDown() && !ms.RightIsDown()) return;
     wxPoint sp = ms.GetPosition();

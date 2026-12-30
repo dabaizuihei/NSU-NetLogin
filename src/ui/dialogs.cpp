@@ -20,8 +20,6 @@ static bool LaunchChromiumDirect(const wxString &exe, const wxString &profile_di
 
 bool OpenPortalDirect(wxWindow *parent) {
     (void)parent;
-    if (wxLaunchDefaultBrowser(wxString::FromUTF8(NSU_PORTAL_URL)))
-        return true;
 #ifdef _WIN32
     wxString pf, pf86, local;
     wxGetEnv("ProgramFiles", &pf);
@@ -62,7 +60,8 @@ bool OpenPortalDirect(wxWindow *parent) {
         if (!path.IsEmpty() && LaunchChromiumDirect(path, profile)) return true;
     }
 #endif
-    return false;
+    /* Fallback to the default browser only when no direct no-proxy Chromium launch worked. */
+    return wxLaunchDefaultBrowser(wxString::FromUTF8(NSU_PORTAL_URL));
 }
 
 enum { ID_ABOUT_UPDATE_BTN = 29101, ID_ABOUT_UPDATE_TIMER = 29102 };

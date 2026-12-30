@@ -420,6 +420,33 @@ static wxString AccountVaultPath() {
     return wxFileName(nsu_data_dir(), wxString::FromUTF8("accounts_index.ini")).GetFullPath();
 }
 
+static std::string VaultDiskSignature() {
+    std::string sig;
+    wxString idx = AccountVaultPath();
+    if (wxFile::Exists(idx)) {
+        wxLogNull no_log;
+        wxFile f;
+        if (f.Open(idx, wxFile::read)) {
+            char buf[16384];
+            size_t n = f.Read(buf, sizeof(buf));
+            f.Close();
+            sig.append(buf, n);
+        }
+    }
+    sig.push_back('\n');
+    wxString cfgp = wxFileName(nsu_data_dir(), wxString::FromUTF8("config.native")).GetFullPath();
+    if (wxFile::Exists(cfgp)) {
+        wxLogNull no_log;
+        wxFile f;
+        if (f.Open(cfgp, wxFile::read)) {
+            wxFileOffset len = f.Length();
+            f.Close();
+            sig += std::to_string((long long)len);
+        }
+    }
+    return sig;
+}
+
 static bool ConfigSameProfile(const NsuConfig &a, const NsuConfig &b) {
     return strcmp(a.account, b.account) == 0 &&
            strcmp(a.provider, b.provider) == 0 &&
@@ -1508,8 +1535,10 @@ void NsuMainFrame::UpdateDynamicControls() {
     if (package_choice_) package_choice_->Enable(!ui_busy);
     if (login_pkg_btn_) login_pkg_btn_->Enable(!ui_busy);
     const bool autostart_op_busy = ui_busy && (last_mode_ == OP_AUTOSTART_INSTALL || last_mode_ == OP_UNINSTALL_KEEP);
-    autostart_switch_->Enable((!ui_busy || autostart_op_busy) && (configured_ || installed_ != 0));
-    if (!autostart_op_busy) autostart_switch_->SetValue(installed_ > 0);
+    (void)autostart_op_busy;
+    /* Disable the switch during register/unregister and keep its dot synced to real state. */
+    autostart_switch_->Enable(!ui_busy && (configured_ || installed_ != 0));
+    autostart_switch_->SetValue(installed_ > 0);
     if (startup_show_switch_) {
         startup_show_switch_->SetValue(!show_window_on_startup_);
         startup_show_switch_->Enable(!ui_busy);
@@ -1752,6 +1781,7 @@ void NsuMainFrame::BeginOperation(int mode, const NsuConfig *explicit_cfg, bool 
         save_make_active_ = op.make_active;
     } else if (mode == OP_FETCH_PACKAGES) {
         op.config = pending_config_;
+        op.allow_session_switch = fetch_allow_switch_;
     } else {
         /* Socket binding hint only (direct connect bypassing system proxy); no adapter selection UI. */
         NsuAdapter bind_ad;
@@ -1837,7 +1867,7 @@ void NsuMainFrame::LaunchOperation(PendingOp op) {
             int count = 0;
             memset(pkgs, 0, sizeof(pkgs));
             NsuSessionState st{-1, -1, {0}, {0}, {0}, 0};
-            r.result = nsu_login_list_packages(&op.config, pkgs, 64, &count, &st);
+            r.result = nsu_login_list_packages(&op.config, pkgs, 64, &count, &st, op.allow_session_switch ? 1 : 0);
             r.state = st;
             r.has_state = true;
             if (r.result == NSU_RESULT_OK) {
@@ -2163,10 +2193,10 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
     }
 
     if (r.mode == OP_FETCH_PACKAGES && r.result == NSU_RESULT_OK) {
-        /* Only KXTC (package list) belongs to the freshly authenticated account; never touch
-         * the live hero card name/package or cache names from another session here. */
+        /* Core verified KXTC and name belong to the freshly authenticated target account. */
         SetPackageChoices(r.packages, fetch_prefer_pkg_);
-        /* Item 14: fetch-packages stage never caches a display name. */
+        if (r.state.fresh_login && r.state.name[0] && !fetch_account_.IsEmpty())
+            RememberAccountName(fetch_account_, U(r.state.name));
     }
 
     RefreshState(false);
@@ -2207,6 +2237,7 @@ void NsuMainFrame::OnOperationDone(NsuOpEvent &evt) {
         SetStatus(first_line(r.message), r.result != NSU_RESULT_OK ? 1 : (r.packages.IsEmpty() ? -1 : 0));
         if (r.result != NSU_RESULT_OK) SetLoginError(first_line(r.message), false, r.message_en);
         else SetLoginError(wxString());
+        if (r.result == NSU_RESULT_OK && campus_env_ok_ && !destroying_) next_status_check_ = 0;
     } else {
         wxString msg = LocalizeOpText(r.message, r.message_en);
         wxString summary = first_line(msg);
@@ -2295,6 +2326,7 @@ void NsuMainFrame::OnMonitorTimer(wxTimerEvent &evt) {
     if (pos_dirty_since_ && nsu_tick_ms() - pos_dirty_since_ >= 1000) {
         CommitWindowPosition();
     }
+    PollExternalVaultChanges();
     if (destroying_ || busy_ || choosing_) return;
     if (nsu_tick_ms() >= next_links_scan_ && !links_scanning_) StartLinksScan();
     if (nsu_tick_ms() >= next_campus_probe_) StartCampusProbe();
@@ -2726,6 +2758,13 @@ void NsuMainFrame::OnLoginFetchPackages(wxCommandEvent &evt) {
     else
         fetch_prefer_pkg_.Clear();
     fetch_account_ = U(cfg.account);
+    fetch_allow_switch_ = true;
+    if (campus_state_.selected == 1 && campus_state_.name[0] && cfg.account[0]) {
+        auto nit = account_names_.find(U(cfg.account));
+        if (nit != account_names_.end() && !nit->second.IsEmpty() &&
+            nit->second == wxString::FromUTF8(campus_state_.name))
+            fetch_allow_switch_ = false; /* online session already belongs to this account */
+    }
     pending_config_ = cfg;
     BeginOperation(OP_FETCH_PACKAGES);
     zero_config(&pending_config_);
@@ -2879,6 +2918,47 @@ void NsuMainFrame::SaveAccountVaultIndex() {
                                name_acc_ptrs.empty() ? nullptr : name_acc_ptrs.data(),
                                name_val_ptrs.empty() ? nullptr : name_val_ptrs.data(),
                                static_cast<int>(name_acc_ptrs.size()));
+    vault_disk_sig_ = VaultDiskSignature();
+}
+
+/* Item 11: detect CLI config set / config use edits while GUI stays open, without interrupting
+ * an in-progress operation or overwriting unsaved text the user is typing. */
+void NsuMainFrame::PollExternalVaultChanges() {
+    if (!vault_loaded_ || !state_loaded_ || busy_ || choosing_ || state_scanning_ || destroying_) return;
+    const uint64_t now = nsu_tick_ms();
+    if (now < next_vault_poll_ms_) return;
+    next_vault_poll_ms_ = now + 2000;
+    std::string sig = VaultDiskSignature();
+    if (sig == vault_disk_sig_) return;
+    if (editing_new_ || config_dirty_) return; /* retry once editing finishes */
+
+    const wxString prev_active = active_account_id_;
+    const wxString prev_edit = editing_account_id_;
+    NsuConfig prev_cfg;
+    memset(&prev_cfg, 0, sizeof(prev_cfg));
+    int prev_idx = VaultIndexBySlot(prev_edit);
+    if (prev_idx >= 0) prev_cfg = accounts_[prev_idx].cfg;
+
+    LoadAccountVault();
+    vault_disk_sig_ = VaultDiskSignature();
+
+    int show_idx = VaultIndexBySlot(prev_edit);
+    if (active_account_id_ != prev_active) {
+        int ai = VaultIndexBySlot(active_account_id_);
+        if (ai >= 0) SelectProfileInForm(ai);
+        else RebuildAccountChoices(editing_account_id_);
+    } else if (show_idx >= 0) {
+        bool changed = !ConfigSameProfile(accounts_[show_idx].cfg, prev_cfg) ||
+                       strcmp(accounts_[show_idx].cfg.password, prev_cfg.password) != 0;
+        if (changed) SelectProfileInForm(show_idx);
+        else RebuildAccountChoices(editing_account_id_);
+    } else {
+        RebuildAccountChoices(editing_account_id_);
+    }
+    memset(&prev_cfg, 0, sizeof(prev_cfg));
+    /* Reload config.native into current_config_ so auto-reconnect uses CLI-selected account. */
+    StartStateScan(false);
+    UpdateDynamicControls();
 }
 
 wxString NsuMainFrame::ProfileLabel(const NsuConfig &cfg) const {
@@ -3107,10 +3187,14 @@ void NsuMainFrame::OnDeleteAccount(wxCommandEvent &evt) {
 
 void NsuMainFrame::OnStartupToggle(wxCommandEvent &evt) {
     (void)evt;
-    if (busy_ || choosing_) return;
+    if (busy_ || choosing_) {
+        UpdateDynamicControls();
+        return;
+    }
     RefreshState(false);
     if (installed_ < 0) {
         SetStatus(wxString::FromUTF8("无法确认自启状态，请检查系统自启设置后重试"), 1);
+        UpdateDynamicControls();
         return;
     }
     if (installed_ == 0) {

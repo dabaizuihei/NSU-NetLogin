@@ -328,52 +328,13 @@ int nsu_phone_message(NsuJson *j) {
            strstr(compact, "phoneverification") || strstr(compact, "voicecode");
 }
 
-static int starts_with_ci(const char *s, const char *prefix) {
-    return nsu_strncasecmp(s, prefix, strlen(prefix)) == 0;
-}
+/* Campus phone verification always uses the fixed dial-in number 028-64888500; the number is
+ * never extracted from portal response text. */
+#define NSU_PHONE_VERIFY_NUMBER "02864888500"
 
-/* Extract only a number following a dialing instruction; never echo an unrelated phone number. */
 void nsu_phone_guidance(NsuJson *j) {
-    static const char *cues[] = {"拨打", "致电", "呼叫", "dial", "call"};
-    char message[4096], number[48];
-    const char *cue = NULL;
-    size_t n = 0, digits = 0;
-    message_text(j, message, sizeof(message));
-    for (int i = 0; i < 5 && !cue; i++) {
-        const char *f = message;
-        while ((f = strstr(f, cues[i])) != NULL) {
-            if (i >= 3) { /* ASCII cues are case-insensitive */
-                if (starts_with_ci(f, cues[i]))
-                    break;
-                f++;
-                continue;
-            }
-            cue = f;
-            break;
-        }
-    }
-    if (cue) {
-        const char *p = cue;
-        int distance = 0;
-        while (*p && !isdigit((unsigned char)*p) && distance++ < 100)
-            p++;
-        while (*p && n < 47 && (isdigit((unsigned char)*p) || strchr(" -()+", *p))) {
-            if (isdigit((unsigned char)*p))
-                digits++;
-            number[n++] = *p++;
-        }
-        while (n && number[n - 1] == ' ')
-            n--;
-        number[n] = '\0';
-        if (digits < 5 || digits > 15 || isdigit((unsigned char)*p))
-            number[0] = '\0';
-    } else {
-        number[0] = '\0';
-    }
-    if (number[0])
-        nsu_set_error("需要电话验证，请拨打：%s\r\n\r\n完成拨号后程序将自动尝试上线", number);
-    else
-        nsu_set_error("校园网要求电话验证，未返回可识别的拨号号码\r\n\r\n请打开 WebCC 查看号码并完成验证，程序将自动尝试上线");
+    (void)j;
+    nsu_set_error("需要电话验证，请拨打：" NSU_PHONE_VERIFY_NUMBER "\r\n\r\n完成拨号后程序将自动尝试上线");
 }
 
 /* Validate the IP and online-device array before deciding whether this device is online. */

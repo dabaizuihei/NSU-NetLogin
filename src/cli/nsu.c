@@ -235,14 +235,14 @@ static void vault_load(CliVault *v) {
     if (!active_found && v->slot_count > 0) snprintf(v->active, sizeof(v->active), "%s", v->slots[0].slot_id);
 }
 
-static void vault_save_index(const CliVault *v) {
+static int vault_save_index(const CliVault *v) {
     const char *slots[MAX_SLOTS], *na[MAX_NAMES], *nv[MAX_NAMES];
     int ns = 0, nn = 0;
     for (int i = 0; i < v->slot_count && i < MAX_SLOTS; i++) slots[ns++] = v->slots[i].slot_id;
     for (int i = 0; i < v->name_count && i < MAX_NAMES; i++) {
         if (v->names[i].name[0]) { na[nn] = v->names[i].account; nv[nn] = v->names[i].name; nn++; }
     }
-    (void)nsu_vault_save_index(v->active, slots, ns, na, nv, nn);
+    return nsu_vault_save_index(v->active, slots, ns, na, nv, nn);
 }
 
 static int vault_find_ref(const CliVault *v, const char *ref) {
@@ -377,12 +377,12 @@ static int resolve_package_if_needed(NsuConfig *c, const char *override_package,
     }
     if (c->package[0]) return 1;
 
-    /* Fetch KXTC packages from a fresh password Login (never OpenNet/CloseNet) */
+    /* Fetch KXTC packages from a fresh password Login (switches stale IP session context if needed) */
     char pkgs[64][512];
     int count = 0;
     NsuSessionState st;
     memset(&st, 0, sizeof(st));
-    int r = nsu_login_list_packages(c, pkgs, 64, &count, &st);
+    int r = nsu_login_list_packages(c, pkgs, 64, &count, &st, 1);
     if (r != NSU_RESULT_OK) {
         fprintf(stderr, "%s\n", nsu_error);
         return 0;
@@ -588,7 +588,7 @@ static int cmd_plans(int argc, char **argv) {
     int count = 0;
     NsuSessionState st;
     memset(&st, 0, sizeof(st));
-    int r = nsu_login_list_packages(&c, pkgs, 64, &count, &st);
+    int r = nsu_login_list_packages(&c, pkgs, 64, &count, &st, 1);
     if (r != NSU_RESULT_OK) {
         fprintf(stderr, "%s\n", nsu_error);
         nsu_secure_zero(&c, sizeof(c));
@@ -764,13 +764,6 @@ static int cmd_config_set(int argc, char **argv) {
         nsu_secure_zero(&saved, sizeof(saved));
     }
 
-    /* Save default config (shared with GUI active config) */
-    if (!nsu_config_save(&target)) {
-        fprintf(stderr, "%s\n", nsu_error);
-        nsu_secure_zero(&target, sizeof(target));
-        return 1;
-    }
-
     /* Upsert matching vault slot (same account+provider+package as GUI ConfigSameProfile) */
     int slot_idx = -1;
     for (int i = 0; i < v.slot_count; i++) {
@@ -800,15 +793,34 @@ static int cmd_config_set(int argc, char **argv) {
             slot_idx = v.slot_count - 1;
         }
     }
-    if (slot_idx >= 0) {
-        snprintf(slot_arg, sizeof(slot_arg), "%s", v.slots[slot_idx].slot_id);
-        snprintf(v.slots[slot_idx].file, sizeof(v.slots[slot_idx].file), "acct_%s.native", slot_arg);
-        v.slots[slot_idx].cfg = target;
-        v.slots[slot_idx].loaded = 1;
-        nsu_config_save_named(v.slots[slot_idx].file, &target);
-        snprintf(v.active, sizeof(v.active), "%s", slot_arg);
+    if (slot_idx < 0) {
+        fprintf(stderr, "账号槽位数量已达上限或槽位创建失败，未保存配置\n");
+        nsu_secure_zero(&target, sizeof(target));
+        return 1;
     }
-    vault_save_index(&v);
+    snprintf(slot_arg, sizeof(slot_arg), "%s", v.slots[slot_idx].slot_id);
+    snprintf(v.slots[slot_idx].file, sizeof(v.slots[slot_idx].file), "acct_%s.native", slot_arg);
+    v.slots[slot_idx].cfg = target;
+    v.slots[slot_idx].loaded = 1;
+    /* Write slot file and index first; only publish config.native after both succeed so a disk
+     * failure never leaves config.native ahead of a stale slot list. */
+    if (!nsu_config_save_named(v.slots[slot_idx].file, &target)) {
+        fprintf(stderr, "槽位配置写入失败：%s\n", nsu_error);
+        nsu_secure_zero(&target, sizeof(target));
+        return 1;
+    }
+    snprintf(v.active, sizeof(v.active), "%s", slot_arg);
+    if (!vault_save_index(&v)) {
+        if (nsu_error[0]) fprintf(stderr, "账号索引写入失败：%s\n", nsu_error);
+        else fprintf(stderr, "账号索引写入失败，请检查磁盘空间或目录权限\n");
+        nsu_secure_zero(&target, sizeof(target));
+        return 1;
+    }
+    if (!nsu_config_save(&target)) {
+        fprintf(stderr, "当前配置写入失败：%s\n", nsu_error);
+        nsu_secure_zero(&target, sizeof(target));
+        return 1;
+    }
     nsu_reset_session();
     nsu_secure_zero(&target, sizeof(target));
     printf("账号配置已加密保存并设为当前激活配置\n");
@@ -828,14 +840,19 @@ static int cmd_config_use(const char *ref) {
         return 1;
     }
     NsuConfig cfg = v.slots[idx].cfg;
+    snprintf(v.active, sizeof(v.active), "%s", v.slots[idx].slot_id);
+    if (!vault_save_index(&v)) {
+        if (nsu_error[0]) fprintf(stderr, "账号索引写入失败：%s\n", nsu_error);
+        else fprintf(stderr, "账号索引写入失败，请检查磁盘空间或目录权限\n");
+        nsu_secure_zero(&cfg, sizeof(cfg));
+        return 1;
+    }
     if (!nsu_config_save(&cfg)) {
         fprintf(stderr, "%s\n", nsu_error);
         nsu_secure_zero(&cfg, sizeof(cfg));
         return 1;
     }
     nsu_secure_zero(&cfg, sizeof(cfg));
-    snprintf(v.active, sizeof(v.active), "%s", v.slots[idx].slot_id);
-    vault_save_index(&v);
     nsu_reset_session();
     char label[800];
     profile_label(&v, &v.slots[idx].cfg, label, sizeof(label));

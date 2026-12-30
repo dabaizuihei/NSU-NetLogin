@@ -162,6 +162,28 @@ done:
     return ok;
 }
 
+/* Resolve GUI binary for autostart: when invoked from CLI nsu.exe, redirect to sibling
+ * NSU-NetLogin.exe so logon tasks do not run the CLI with --startup and exit immediately. */
+static int resolve_autostart_exe_w(WCHAR *out, size_t cap) {
+    DWORD n = GetModuleFileNameW(NULL, out, (DWORD)cap);
+    if (!n || n >= cap) return 0;
+    WCHAR *slash = wcsrchr(out, L'\\');
+    const WCHAR *base = slash ? slash + 1 : out;
+    if (_wcsicmp(base, L"nsu.exe") != 0) return 1;
+    if (!slash) return 0;
+    size_t dir_len = (size_t)(slash - out);
+    static const WCHAR leaf[] = L"\\NSU-NetLogin.exe";
+    if (dir_len + sizeof(leaf) / sizeof(leaf[0]) >= cap) return 0;
+    WCHAR candidate[MAX_PATH];
+    wcsncpy(candidate, out, dir_len);
+    candidate[dir_len] = L'\0';
+    wcscat(candidate, leaf);
+    DWORD attr = GetFileAttributesW(candidate);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    wcscpy(out, candidate);
+    return 1;
+}
+
 /* mode 3 queries, mode 2 validates XML, mode 1 installs, mode 0 uninstalls. */
 static int task_operation(int install, const WCHAR *test_name) {
     ITaskService *service = NULL;
@@ -246,9 +268,13 @@ static int task_operation(int install, const WCHAR *test_name) {
         task_stage = L"核对卸载结果";
         ok = lookup_task(folder, name) == 0;
     } else {
-        length = GetModuleFileNameW(NULL, exe, MAX_PATH);
         task_stage = L"准备自启动任务";
-        if (!length || length >= MAX_PATH || !xml_escape(exe, escaped, 1600)) {
+        length = resolve_autostart_exe_w(exe, MAX_PATH) ? (DWORD)wcslen(exe) : 0;
+        if (!length) {
+            h = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+            goto done;
+        }
+        if (!xml_escape(exe, escaped, 1600)) {
             h = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
             goto done;
         }

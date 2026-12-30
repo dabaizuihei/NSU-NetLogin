@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 #ifndef NSU_VERSION
-#define NSU_VERSION "2.1.0"
+#define NSU_VERSION "2.1.2"
 #endif
 #define NSU_REPOSITORY_URL "https://github.com/dabaizuihei/NSU-NetLogin"
 #define NSU_ORIGINAL_URL "https://github.com/L1Xu4n/NSU-net-autologin"
@@ -153,11 +153,14 @@ int nsu_connect(const NsuConfig *c, int action, NsuProgress progress, const NsuA
 /* 1 = when max online devices (MOC) are occupied, kick one OIA session offline before going online;
  * 0 = never kick other online devices (default). Process-wide setting; set before nsu_connect. */
 void nsu_set_kick_on_full(int enabled);
-/* Authenticate account/password only (never OpenNet/CloseNet), then return all KXTC package names.
- * On success returns NSU_RESULT_OK and writes up to max_count names into packages and *count.
- * status->name/package are always cleared (session name may belong to another online user). */
+/* Authenticate account/password with a fresh Login and return the target account's KXTC package names
+ * plus its verified display name (status->name, with status->fresh_login = 1 and status->package empty).
+ * Portal GetInfo describes the IP's live online session while this IP itself is online: when
+ * allow_session_switch is non-zero and nsu_online(j) == 1, the old online session on this IP is closed
+ * (CloseNet on Data.IP, never OpenNet here) so KXTC/XM belong to the requested account, not that user.
+ * When allow_session_switch is zero, never sends CloseNet (caller knows session already belongs to c). */
 int nsu_login_list_packages(const NsuConfig *c, char packages[][512], int max_count, int *count,
-                            NsuSessionState *status);
+                            NsuSessionState *status, int allow_session_switch);
 
 /* --------------------------------------------------------- software update (GitHub Releases) */
 

@@ -68,17 +68,16 @@ static void xml_escape(const char *s, char *out, size_t cap) {
 #include <unistd.h>
 #include <signal.h>
 
-static void launchctl_run(char **argv) {
+static int launchctl_run(char **argv) {
     pid_t pid = fork();
     if (pid != 0) {
         int status = 0;
-        if (pid > 0) {
-            for (;;) {
-                pid_t w = waitpid(pid, &status, 0);
-                if (w == pid || (w < 0 && errno != EINTR)) break;
-            }
+        if (pid < 0) return -1;
+        for (;;) {
+            pid_t w = waitpid(pid, &status, 0);
+            if (w == pid || (w < 0 && errno != EINTR)) break;
         }
-        return;
+        return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
     }
     int devnull = open("/dev/null", O_WRONLY);
     if (devnull >= 0) {
@@ -90,6 +89,36 @@ static void launchctl_run(char **argv) {
     _exit(127);
 }
 
+static int resolve_autostart_exe(char *exe, size_t cap) {
+    if (!nsu_executable_path(exe, cap)) return 0;
+    const char *slash = strrchr(exe, '/');
+    const char *base = slash ? slash + 1 : exe;
+    if (strcmp(base, "nsu") != 0) return 1;
+    char candidate[1200];
+    size_t dir_len = slash ? (size_t)(slash - exe) : 1u;
+    if (dir_len + 32u < sizeof(candidate)) {
+        snprintf(candidate, sizeof(candidate), "%.*s/NSU-NetLogin", (int)dir_len, exe);
+        if (nsu_file_exists(candidate) && access(candidate, X_OK) == 0) {
+            nsu_strlcpy(exe, candidate, cap);
+            return 1;
+        }
+    }
+    if (dir_len + 64u < sizeof(candidate)) {
+        snprintf(candidate, sizeof(candidate), "%.*s/NSU-NetLogin.app/Contents/MacOS/NSU-NetLogin",
+                 (int)dir_len, exe);
+        if (nsu_file_exists(candidate) && access(candidate, X_OK) == 0) {
+            nsu_strlcpy(exe, candidate, cap);
+            return 1;
+        }
+    }
+    const char *installed = "/Applications/NSU-NetLogin.app/Contents/MacOS/NSU-NetLogin";
+    if (nsu_file_exists(installed) && access(installed, X_OK) == 0) {
+        nsu_strlcpy(exe, installed, cap);
+        return 1;
+    }
+    return 0;
+}
+
 static void autostart_label_target(char *out, size_t cap) {
     snprintf(out, cap, "gui/%u/com.nsu.netlogin", (unsigned)getuid());
 }
@@ -98,16 +127,26 @@ static void autostart_gui_target(char *out, size_t cap) {
     snprintf(out, cap, "gui/%u", (unsigned)getuid());
 }
 
+static int launchctl_service_loaded(void) {
+    char target[128];
+    char *args[4];
+    autostart_label_target(target, sizeof(target));
+    args[0] = (char *)"launchctl"; args[1] = (char *)"print"; args[2] = target; args[3] = NULL;
+    return launchctl_run(args) == 0;
+}
+
 int nsu_autostart_status(void) {
     char path[1200], exe[1024], escaped[2048], content[8192];
     size_t len = 0;
     autostart_path(path, sizeof(path));
     if (!nsu_file_exists(path)) return 0;
-    if (!nsu_executable_path(exe, sizeof(exe))) return 0;
+    if (!resolve_autostart_exe(exe, sizeof(exe))) return 0;
     if (!nsu_read_file(path, content, sizeof(content) - 1, &len) || len == 0) return 0;
     content[len < sizeof(content) ? len : sizeof(content) - 1] = '\0';
     xml_escape(exe, escaped, sizeof(escaped));
-    return (strstr(content, escaped) || strstr(content, exe)) ? 1 : 0;
+    if (!strstr(content, escaped) && !strstr(content, exe)) return 0;
+    /* Plist text alone is not enough: the LaunchAgent must actually be loaded in launchd. */
+    return launchctl_service_loaded() ? 1 : 0;
 }
 
 int nsu_autostart_set(int install) {
@@ -117,7 +156,7 @@ int nsu_autostart_set(int install) {
         char target[128];
         char *args[4];
         autostart_label_target(target, sizeof(target));
-        args[0] = "launchctl"; args[1] = "bootout"; args[2] = target; args[3] = NULL;
+        args[0] = (char *)"launchctl"; args[1] = (char *)"bootout"; args[2] = target; args[3] = NULL;
         launchctl_run(args);
         remove(path);
         if (nsu_file_exists(path)) {
@@ -126,8 +165,8 @@ int nsu_autostart_set(int install) {
         }
         return 1;
     }
-    if (!nsu_executable_path(exe, sizeof(exe))) {
-        nsu_strlcpy(nsu_error, "无法确定程序路径，不能注册开机自启", NSU_ERROR_CAP);
+    if (!resolve_autostart_exe(exe, sizeof(exe))) {
+        nsu_strlcpy(nsu_error, "未找到图形程序，请通过图形客户端开启开机自启", NSU_ERROR_CAP);
         return 0;
     }
     nsu_strlcpy(dir, path, sizeof(dir));
@@ -160,14 +199,19 @@ int nsu_autostart_set(int install) {
         char label[160], guid[64];
         char *bootout_args[4], *bootstrap_args[5];
         autostart_label_target(label, sizeof(label));
-        bootout_args[0] = "launchctl"; bootout_args[1] = "bootout"; bootout_args[2] = label; bootout_args[3] = NULL;
+        bootout_args[0] = (char *)"launchctl"; bootout_args[1] = (char *)"bootout"; bootout_args[2] = label; bootout_args[3] = NULL;
         launchctl_run(bootout_args);
+        usleep(200000);
         autostart_gui_target(guid, sizeof(guid));
-        bootstrap_args[0] = "launchctl"; bootstrap_args[1] = "bootstrap"; bootstrap_args[2] = guid;
+        bootstrap_args[0] = (char *)"launchctl"; bootstrap_args[1] = (char *)"bootstrap"; bootstrap_args[2] = guid;
         bootstrap_args[3] = path; bootstrap_args[4] = NULL;
-        launchctl_run(bootstrap_args);
+        int rc = launchctl_run(bootstrap_args);
+        if (rc != 0 && !launchctl_service_loaded()) {
+            nsu_strlcpy(nsu_error, "开机自启注册失败：系统未加载自启服务，请检查系统设置中的登录项权限", NSU_ERROR_CAP);
+            return 0;
+        }
     }
-    return 1;
+    return launchctl_service_loaded() ? 1 : 0;
 }
 
 #else /* Linux */
@@ -282,35 +326,52 @@ static void write_desktop_entry(const char *path, const char *exe, int with_star
     }
 }
 
-int nsu_autostart_status(void) {
-    char path[1200], exe[1024], escaped[2400], content[8192];
-    size_t len = 0;
-    autostart_path(path, sizeof(path));
-    if (!nsu_file_exists(path)) return 0;
-    if (!nsu_executable_path(exe, sizeof(exe))) return 0;
-    if (!nsu_read_file(path, content, sizeof(content) - 1, &len) || len == 0) return 0;
-    content[len < sizeof(content) ? len : sizeof(content) - 1] = '\0';
-    exec_escape(exe, escaped, sizeof(escaped));
-    return (strstr(content, escaped) || strstr(content, exe) || strstr(content, "NSU-NetLogin")) ? 1 : 0;
-}
-
 /* Resolve GUI binary for autostart: prefer $APPIMAGE (handled by nsu_executable_path) or the
  * current GUI executable; when invoked from bare `nsu` CLI use sibling GUI NSU-NetLogin. */
-static int resolve_autostart_exe(char *exe, size_t cap) {
+static int resolve_autostart_exe(char *exe, size_t cap, int quiet) {
     if (!nsu_executable_path(exe, cap)) return 0;
     const char *slash = strrchr(exe, '/');
     const char *base = slash ? slash + 1 : exe;
     if (strcmp(base, "nsu") != 0) return 1;
     char candidate[1200];
     size_t dir_len = slash ? (size_t)(slash - exe) : 1u;
-    if (dir_len + 32u >= sizeof(candidate)) return 0;
-    snprintf(candidate, sizeof(candidate), "%.*s/NSU-NetLogin", (int)dir_len, exe);
-    if (!nsu_file_exists(candidate)) {
-        nsu_strlcpy(nsu_error, "未找到图形程序，请通过图形客户端开启开机自启", NSU_ERROR_CAP);
-        return 0;
+    if (dir_len + 32u < sizeof(candidate)) {
+        snprintf(candidate, sizeof(candidate), "%.*s/NSU-NetLogin", (int)dir_len, exe);
+        if (!nsu_file_exists(candidate) || access(candidate, X_OK) != 0) {
+            if (!quiet) nsu_strlcpy(nsu_error, "未找到图形程序，请通过图形客户端开启开机自启", NSU_ERROR_CAP);
+            return 0;
+        }
+        nsu_strlcpy(exe, candidate, cap);
+        return 1;
     }
-    nsu_strlcpy(exe, candidate, cap);
-    return 1;
+    if (!quiet) nsu_strlcpy(nsu_error, "未找到图形程序，请通过图形客户端开启开机自启", NSU_ERROR_CAP);
+    return 0;
+}
+
+int nsu_autostart_status(void) {
+    char path[1200], exe[1024], escaped[2400], expected_exec[2800], content[8192];
+    size_t len = 0;
+    autostart_path(path, sizeof(path));
+    if (!nsu_file_exists(path)) return 0;
+    if (!resolve_autostart_exe(exe, sizeof(exe), 1)) return 0;
+    if (access(exe, X_OK) != 0) return 0;
+    if (!nsu_read_file(path, content, sizeof(content) - 1, &len) || len == 0) return 0;
+    content[len < sizeof(content) ? len : sizeof(content) - 1] = '\0';
+    if (strstr(content, "Hidden=true") || strstr(content, "X-GNOME-Autostart-enabled=false")) return 0;
+    exec_escape(exe, escaped, sizeof(escaped));
+    snprintf(expected_exec, sizeof(expected_exec), "Exec=%s --startup", escaped);
+    size_t elen = strlen(expected_exec);
+    /* Match the exact Exec= line and target executable, never the Name=NSU-NetLogin line. */
+    const char *p = content;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+        while (ll > 0 && (p[ll - 1] == '\r' || p[ll - 1] == ' ')) ll--;
+        if (ll == elen && strncmp(p, expected_exec, elen) == 0) return 1;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
 }
 
 int nsu_autostart_set(int install) {
@@ -324,7 +385,7 @@ int nsu_autostart_set(int install) {
         }
         return 1;
     }
-    if (!resolve_autostart_exe(exe, sizeof(exe))) {
+    if (!resolve_autostart_exe(exe, sizeof(exe), 0)) {
         if (!nsu_error[0])
             nsu_strlcpy(nsu_error, "无法确定程序路径，不能注册开机自启", NSU_ERROR_CAP);
         return 0;
@@ -382,6 +443,15 @@ int nsu_autostart_tests(void) {
     if (ok && nsu_read_file(menu_path, content, sizeof(content) - 1, &len)) {
         content[len] = '\0';
         if (strstr(content, "--startup")) ok = 0;
+    }
+    /* Item 6 regression: Name=NSU-NetLogin alone must not count as enabled when Exec is wrong. */
+    {
+        const char *fake = "[Desktop Entry]\nType=Application\nName=NSU-NetLogin\n"
+                           "Exec=\"/nonexistent/nsu-netlogin\" --startup\n";
+        if (nsu_write_file_atomic(path, fake, strlen(fake))) {
+            if (nsu_autostart_status() != 0) ok = 0;
+            remove(path);
+        } else ok = 0;
     }
     if (nsu_autostart_set(0) != 1 || nsu_autostart_status() != 0 || nsu_file_exists(path)) ok = 0;
     if (!nsu_file_exists(menu_path)) ok = 0;

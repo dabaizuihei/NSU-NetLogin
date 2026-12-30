@@ -228,6 +228,7 @@ public:
 private:
     friend class DropdownListWindow;
     void SelectFromPopup(int index);
+    void HandleKeyCode(int k);
 
     void OnPaint(wxPaintEvent &evt);
     void OnLeftDown(wxMouseEvent &evt);

@@ -557,10 +557,12 @@ done:
     return r;
 }
 
-/* Login with account/password only, then read available packages from GetInfo KXTC.
- * Never sends OpenNet or CloseNet, so querying packages never changes live network sessions. */
+/* Fresh password Login, then read this account's KXTC packages and verified name from GetInfo.
+ * Never sends OpenNet. When allow_session_switch is non-zero and this IP is still online under an
+ * existing session (nsu_online == 1), closes that IP session first so GetInfo stops returning the
+ * other account's KXTC/XM. */
 int nsu_login_list_packages(const NsuConfig *c, char packages[][512], int max_count, int *count,
-                            NsuSessionState *status) {
+                            NsuSessionState *status, int allow_session_switch) {
     NsuTransport *conn = (NsuTransport *)calloc(1, sizeof(NsuTransport));
     NsuJson *j = (NsuJson *)calloc(1, sizeof(NsuJson));
     int r = NSU_RESULT_FAILED, authenticated = 0, n = 0, waiting = 0, z;
@@ -624,17 +626,71 @@ int nsu_login_list_packages(const NsuConfig *c, char packages[][512], int max_co
         r = NSU_RESULT_FAILED;
         goto done;
     }
-    fill_status_info(status, j, nsu_online(j));
-    /* Data.XM / OIA describe whoever currently owns this IP's online session, not the freshly
-     * authenticated account. Only KXTC belongs to that account's fresh Login; drop session name. */
-    /* Item 14: fetch-packages stage NEVER returns or caches a display name — without OpenNet we cannot
-     * prove Data.XM belongs to the account just authenticated (IP-level context may belong to another
-     * online session). Only nsu_connect fresh_login + actual online binds a name to an account. */
+    int state = nsu_online(j);
+    if (state == 1 && allow_session_switch) {
+        /* This IP itself still has an online session (another user A or an old session): GetInfo keeps
+         * returning that session's KXTC and XM. Close only this IP's session (never OpenNet here),
+         * confirm offline, then re-run fresh Login so auth context and GetInfo belong to target B. */
+        char close_ip[64], qip[128], cbody[512];
+        memset(close_ip, 0, sizeof(close_ip));
+        close_ip_from_info(j, &conn->adapter, close_ip, sizeof(close_ip));
+        if (close_ip[0] && nsu_json_quote(close_ip, qip, sizeof(qip)))
+            snprintf(cbody, sizeof(cbody), "{\"DoWhat\":\"CloseNet\",\"IP\":%s}", qip);
+        else
+            nsu_strlcpy(cbody, "{\"DoWhat\":\"CloseNet\"}", sizeof(cbody));
+        r = request(conn, cbody, j);
+        if (r != NSU_RESULT_OK) goto done;
+        if (!nsu_json_success(j)) {
+            nsu_strlcpy(nsu_error, "当前 IP 原在线会话下线失败，无法获取该账号套餐，请稍后重试", NSU_ERROR_CAP);
+            r = NSU_RESULT_FAILED;
+            goto done;
+        }
+        int released = 0;
+        if (!pause_ms(800, 1)) { r = NSU_RESULT_BUSY; goto done; }
+        for (int attempt = 0; attempt < 6; attempt++) {
+            r = request(conn, "{\"DoWhat\":\"GetInfo\"}", j);
+            if (r) goto done;
+            if (!nsu_json_success(j)) {
+                nsu_strlcpy(nsu_error, "查询下线状态失败，无法获取该账号套餐", NSU_ERROR_CAP);
+                r = NSU_RESULT_FAILED;
+                goto done;
+            }
+            if (nsu_online(j) == 0) { released = 1; break; }
+            if (!pause_ms(1000, 1)) { r = NSU_RESULT_BUSY; goto done; }
+        }
+        if (!released) {
+            nsu_strlcpy(nsu_error, "当前 IP 下线尚未确认，请稍后重新获取套餐", NSU_ERROR_CAP);
+            r = NSU_RESULT_FAILED;
+            goto done;
+        }
+        /* Re-run fresh Login (body above still holds the exact Login JSON, not overwritten). */
+        r = request(conn, body, j);
+        if (r) goto done;
+        if (!nsu_json_success(j)) {
+            const char *msg = nsu_json_str(j, nsu_json_prop(j, 1, "Message"));
+            if (msg && *msg)
+                snprintf(nsu_error, NSU_ERROR_CAP, "登录失败：%s", msg);
+            else
+                nsu_strlcpy(nsu_error, "登录失败：请检查账号和密码是否正确", NSU_ERROR_CAP);
+            r = NSU_RESULT_FAILED;
+            goto done;
+        }
+        r = request(conn, "{\"DoWhat\":\"GetInfo\"}", j);
+        if (r) goto done;
+        if (!nsu_json_success(j) || nsu_online(j) != 0) {
+            nsu_strlcpy(nsu_error, "登录成功，但获取套餐上下文失败，请稍后重试", NSU_ERROR_CAP);
+            r = NSU_RESULT_FAILED;
+            goto done;
+        }
+        state = 0;
+    }
+    fill_status_info(status, j, -1);
     if (status) {
-        status->name[0] = '\0';
+        /* XM and KXTC are now verified to belong to the freshly authenticated account: this IP is
+         * offline (state == 0) or caller confirmed the online session already belongs to c. */
+        status->selected = -1;
         status->package[0] = '\0';
-        status->group[0] = '\0';
-        status->fresh_login = 0;
+        status->fresh_login = 1;
     }
     if (packages && max_count > 0) {
         int data = nsu_json_prop(j, 1, "Data"), kxtc = nsu_json_prop(j, data, "KXTC");
@@ -657,6 +713,7 @@ done:
     if (status && r) {
         status->selected = status->other = -1;
         status->name[0] = '\0'; status->package[0] = '\0'; status->group[0] = '\0';
+        status->fresh_login = 0;
     }
     if (r == NSU_RESULT_PHONE) nsu_phone_guidance(j);
     if (!test_replies && authenticated && conn) {
@@ -706,7 +763,8 @@ static int scenario(const NsuConfig *c, const char **actions, const char **repli
 }
 
 static int scan_scenario(const NsuConfig *c, const char **actions, const char **replies, int count,
-                         int expected, int exp_n, const char *exp_pkg0) {
+                         int expected, int exp_n, const char *exp_pkg0, int allow_switch,
+                         const char *exp_name) {
     int r, ok, n = -1;
     char pkgs[8][512];
     NsuSessionState st = {-1, -1, {0}, {0}, {0}, 0};
@@ -717,14 +775,14 @@ static int scan_scenario(const NsuConfig *c, const char **actions, const char **
     test_index = 0;
     test_mismatch = 0;
     test_clock = 0;
-    r = nsu_login_list_packages(c, pkgs, 8, &n, &st);
+    r = nsu_login_list_packages(c, pkgs, 8, &n, &st, allow_switch);
     test_replies = NULL;
     ok = (r == expected && test_index == count && !test_mismatch);
     if (ok && expected == NSU_RESULT_OK) {
         if (n != exp_n) ok = 0;
         if (exp_n > 0 && exp_pkg0 && strcmp(pkgs[0], exp_pkg0) != 0) ok = 0;
-        /* Item 14: fetch-packages must never populate name/package or fresh_login. */
-        if (st.name[0] || st.package[0] || st.fresh_login) ok = 0;
+        if (st.selected != -1 || st.package[0] || !st.fresh_login) ok = 0;
+        if (exp_name ? strcmp(st.name, exp_name) != 0 : st.name[0] != '\0') ok = 0;
     }
     memset(pkgs, 0, sizeof(pkgs));
     return ok;
@@ -749,10 +807,14 @@ int nsu_protocol_tests(void) {
     nsu_json_parse(j, "{\"Message\":\"电话验证：请使用绑定手机 13800138000 拨打 <b>028-12345678</b> "
                       "完成验证\"}");
     nsu_phone_guidance(j);
-    fail += !nsu_phone_message(j) || !strstr(nsu_error, "028-12345678") || strstr(nsu_error, "13800138000") != NULL;
+    fail += !nsu_phone_message(j) || !strstr(nsu_error, "02864888500") ||
+            strstr(nsu_error, "13800138000") != NULL || strstr(nsu_error, "028-12345678") != NULL;
     nsu_json_parse(j, "{\"Message\":\"phone verification\"}");
     nsu_phone_guidance(j);
-    fail += !strstr(nsu_error, "未返回");
+    fail += !strstr(nsu_error, "02864888500");
+    nsu_json_parse(j, "{\"Message\":\"Please Dial 028-99999999 now\"}");
+    nsu_phone_guidance(j);
+    fail += !strstr(nsu_error, "02864888500") || strstr(nsu_error, "028-99999999") != NULL;
     fail += !nsu_json_parse(j, "{\"Data\":{\"IP\":\"1\",\"OIA\":[{\"IP\":\"1\"}]}}") ||
             nsu_online(j) != 1;
     fail += !nsu_json_parse(j, "{\"Data\":{\"IP\":\"1\"}}") || nsu_online(j) != -1;
@@ -981,17 +1043,45 @@ int nsu_protocol_tests(void) {
                                       "{\"Result\":false,\"Message\":\"用户名或密码不正确！\"}"};
         nsu_strlcpy(c.account, "2023123456", sizeof(c.account));
         nsu_strlcpy(c.password, "test123", sizeof(c.password));
-        fail += !scan_scenario(&c, f, fr, 3, NSU_RESULT_OK, 3, "学生-移动-200M");
-        fail += !scan_scenario(&c, bad_f, bad_fr, 2, NSU_RESULT_FAILED, 0, NULL) ||
+        fail += !scan_scenario(&c, f, fr, 3, NSU_RESULT_OK, 3, "学生-移动-200M", 1, NULL);
+        fail += !scan_scenario(&c, bad_f, bad_fr, 2, NSU_RESULT_FAILED, 0, NULL, 1, NULL) ||
                 !strstr(nsu_error, "密码错误");
-        fail += !scan_scenario(&c, online_f, online_fr, 3, NSU_RESULT_OK, 2, "学生-移动-200M");
+        /* Same account already online on this IP (allow_switch=0): no CloseNet, keep 3 requests. */
+        fail += !scan_scenario(&c, online_f, online_fr, 3, NSU_RESULT_OK, 2, "学生-移动-200M", 0, NULL);
         const char *pkg_xm_empty_oia =
             "{\"Result\":true,\"Data\":{\"IP\":\"10.0.0.5\","
             "\"XM\":\"\u6d4b\u8bd5\u59d3\u540d\",\"OIA\":[],\"MOC\":2,"
             "\"KXTC\":[{\"\u5957\u9910\u540d\u79f0\":\"test-pkg\"}]}}";
         const char *xm_fr[] = {"{\"Result\":false}", yes, pkg_xm_empty_oia};
-        fail += !scan_scenario(&c, f, xm_fr, 3, NSU_RESULT_OK, 1, "test-pkg");
-        fail += !scan_scenario(&c, online_bad_f, online_bad_fr, 2, NSU_RESULT_FAILED, 0, NULL) ||
+        /* IP offline (OIA empty): verified fresh Login context returns this account's own name. */
+        fail += !scan_scenario(&c, f, xm_fr, 3, NSU_RESULT_OK, 1, "test-pkg", 1, "\u6d4b\u8bd5\u59d3\u540d");
+        /* Adding B while A is online on this IP: GetInfo initially returns A's KXTC/XM; core must
+         * CloseNet Data.IP, confirm offline, re-Login B and return B's own KXTC and name. */
+        const char *pkg_a_online =
+            "{\"Result\":true,\"Data\":{\"IP\":\"10.0.0.5\",\"XM\":\"\u7532\u4e59\u4e59\","
+            "\"OIA\":[{\"IP\":\"10.0.0.5\",\"Package\":{\"\u5957\u9910\u540d\u79f0\":\"A-only-plan\"}}],"
+            "\"MOC\":1,\"KXTC\":[{\"\u5957\u9910\u540d\u79f0\":\"A-only-plan\"}]}}";
+        const char *pkg_b_off =
+            "{\"Result\":true,\"Data\":{\"IP\":\"10.0.0.5\",\"XM\":\"\u4e19\u4e01\u4e01\","
+            "\"OIA\":[],\"MOC\":1,\"KXTC\":[{\"\u5957\u9910\u540d\u79f0\":\"B-only-plan\"}]}}";
+        const char *sw_a[] = {"Check", "Login", "GetInfo", "CloseNet", "GetInfo", "Login", "GetInfo"};
+        const char *sw_r[] = {yes, yes, pkg_a_online, yes, pkg_b_off, yes, pkg_b_off};
+        test_close_ip_expected = "10.0.0.5";
+        fail += !scan_scenario(&c, sw_a, sw_r, 7, NSU_RESULT_OK, 1, "B-only-plan", 1, "\u4e19\u4e01\u4e01");
+        test_close_ip_expected = NULL;
+        /* Also verify a multi-poll release (first GetInfo still online) still ends with B's data. */
+        const char *sw_poll_a[] = {"Check", "Login", "GetInfo", "CloseNet", "GetInfo", "GetInfo", "Login", "GetInfo"};
+        const char *sw_poll_r[] = {yes, yes, pkg_a_online, yes, pkg_a_online, pkg_b_off, yes, pkg_b_off};
+        test_close_ip_expected = "10.0.0.5";
+        fail += !scan_scenario(&c, sw_poll_a, sw_poll_r, 8, NSU_RESULT_OK, 1, "B-only-plan", 1, "\u4e19\u4e01\u4e01");
+        /* If CloseNet is rejected, must fail cleanly and never leak A's package or A's name. */
+        const char *sw_fail_a[] = {"Check", "Login", "GetInfo", "CloseNet"};
+        const char *sw_fail_r[] = {yes, yes, pkg_a_online, "{\"Result\":false}"};
+        test_close_ip_expected = "10.0.0.5";
+        fail += !scan_scenario(&c, sw_fail_a, sw_fail_r, 4, NSU_RESULT_FAILED, 0, NULL, 1, NULL) ||
+                !strstr(nsu_error, "下线失败");
+        test_close_ip_expected = NULL;
+        fail += !scan_scenario(&c, online_bad_f, online_bad_fr, 2, NSU_RESULT_FAILED, 0, NULL, 1, NULL) ||
                 !strstr(nsu_error, "用户名或密码不正确");
     }
     /* Item 2: cancel flag aborts an in-flight/pending INSPECT without sending further portal requests,

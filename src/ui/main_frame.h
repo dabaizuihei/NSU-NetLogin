@@ -146,6 +146,7 @@ private:
         bool make_active = true;
         bool has_explicit_config = false;
         bool force_relogin = false;
+        bool allow_session_switch = true;
     };
 
     void BuildUi();
@@ -201,6 +202,7 @@ private:
         NsuConfig cfg;
     };
     void LoadAccountVault();
+    void PollExternalVaultChanges();
     void SaveAccountVaultIndex();
     wxString NewVaultSlotId() const;
     int VaultIndexBySlot(const wxString &slot_id) const;
@@ -319,8 +321,11 @@ private:
     wxString connecting_account_;
     bool save_make_active_ = true;
     wxString fetch_prefer_pkg_;
+    bool fetch_allow_switch_ = true;
     bool editing_new_ = false;
     bool vault_loaded_ = false;
+    std::string vault_disk_sig_;
+    uint64_t next_vault_poll_ms_ = 0;
     bool is_dark_ = false;
     bool initial_config_filled_ = false;
     bool force_config_fill_ = false;
